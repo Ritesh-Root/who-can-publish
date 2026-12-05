@@ -121,7 +121,7 @@ test('a slot is released when the inner call throws', async () => {
   assert.equal(n, 2);
 });
 
-test('R28a: has() is true only for a cached version fact', async () => {
+test('R28a: has() is true when the version lookup is answered from cache (fact or not-found)', async () => {
   const f = cachedFacts({
     version: async (n, v) => (n === 'gone' ? 'not-found' : n === 'bad' ? 'failed' : vf(n, v)),
     collaborators: async () => ['x'],
@@ -133,7 +133,7 @@ test('R28a: has() is true only for a cached version fact', async () => {
   await f.collaborators('q');
   assert.equal(f.has('p', '1.0.0'), true);
   assert.equal(f.has('p', '1.0.1'), false);
-  assert.equal(f.has('gone', '1.0.0'), false);
+  assert.equal(f.has('gone', '1.0.0'), true, 'a cached 404 is answered without a registry call');
   assert.equal(f.has('bad', '1.0.0'), false);
   assert.equal(f.has('q', '1.0.0'), false);
 });
@@ -186,4 +186,14 @@ test('R28e: concurrent identical lookups share one inner call; a failure is not 
   fail = false;
   assert.deepEqual(await f.version('p', '1.0.0'), vf('p', '1.0.0'));
   assert.equal(calls, 4);
+});
+
+test('has() turns false again when a cached not-found expires', async () => {
+  let t = 0;
+  const f = cachedFacts({ version: async () => 'not-found', collaborators: async () => 'not-found' }, { now: () => t });
+  await f.version('gone', '1.0.0');
+  t += HOUR - 1;
+  assert.equal(f.has('gone', '1.0.0'), true);
+  t += 1;
+  assert.equal(f.has('gone', '1.0.0'), false);
 });

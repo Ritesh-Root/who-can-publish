@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import type pg from 'pg';
 import { createPgStore } from '../src/server/store.ts';
 import type { PublishRow } from '../src/core/types.ts';
+import { readFileSync } from 'node:fs';
 
 const URL_OK = 'postgres://user:pw@secret-host.invalid:5432/db?sslmode=require';
 
@@ -125,4 +126,10 @@ test('markUnavailable stamps unavailable_at', async () => {
   assert.equal(seen.length, 1);
   assert.match(seen[0]!, /unavailable_at = now\(\)/);
   assert.match(seen[0]!, /INSERT INTO packages \(name, unavailable, unavailable_at\) VALUES \(\$1, true, now\(\)\)/);
+});
+
+test('schema.sql adds unavailable_at to tables built from the older schema', () => {
+  const sql = readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8');
+  assert.match(sql, /ALTER TABLE packages ADD COLUMN IF NOT EXISTS unavailable_at timestamptz;/);
+  assert.ok(sql.indexOf('CREATE TABLE IF NOT EXISTS packages') < sql.indexOf('ALTER TABLE packages'));
 });

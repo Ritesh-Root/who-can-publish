@@ -37,6 +37,7 @@ const TREND_FAILURE_MS = 10_000;
 const BUDGET = 5000; // uncached registry lookups per client per BUDGET_WINDOW_MS
 const BUDGET_WINDOW_MS = 600_000;
 const MAX_REPORTS_IN_FLIGHT = 8;
+const MAX_REPORTS_PER_CLIENT = 2;
 const DEFAULT_DEADLINE_MS = 45_000;
 const DEFAULT_STORE_TIMEOUT_MS = 5000;
 
@@ -66,10 +67,10 @@ export function clientIp(socketAddress: string | undefined, forwardedFor: string
 }
 
 /**
- * Rate-limit key: IPv6 clients share one key per /64 (one subscriber holds the whole prefix),
- * IPv4-mapped addresses key as plain IPv4.
+ * Client key: IPv6 clients share one key per /64 (one subscriber holds the whole prefix), or per /56 when
+ * `prefixBits` is 56 (a subscriber may hold 256 /64s). IPv4-mapped addresses key as plain IPv4.
  */
-export function ipKey(ip: string): string {
+export function ipKey(ip: string, prefixBits: 64 | 56 = 64): string {
   if (isIP(ip) !== 6) return ip;
   let text = ip.split('%')[0]!.toLowerCase();
   const tail = text.slice(text.lastIndexOf(':') + 1);
@@ -83,7 +84,8 @@ export function ipKey(ip: string): string {
   const groups = rest === undefined ? left : [...left, ...Array<string>(8 - left.length - right.length).fill('0'), ...right];
   const n = groups.map((g) => parseInt(g, 16));
   if (n.slice(0, 5).every((g) => g === 0) && n[5] === 0xffff) return `${n[6]! >> 8}.${n[6]! & 255}.${n[7]! >> 8}.${n[7]! & 255}`;
-  return `v6:${n.slice(0, 4).map((g) => g.toString(16)).join(':')}`;
+  const last = prefixBits === 64 ? n[3]! : n[3]! & 0xff00;
+  return `v6:${[...n.slice(0, 3), last].map((g) => g.toString(16)).join(':')}`;
 }
 
 /** Rejects if the promise has not settled in `ms`; the late result is dropped. */
@@ -240,6 +242,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
   }
 
   let inFlight = 0; // report requests currently doing lookups
+  const perClient = new Map<string, number>(); // same, per rate-limit key; entries are deleted at zero
   let trendCache: { at: number; points: TrendPoint[] } | undefined;
   let trendFailedAt = -Infinity;
   let trendRunning: Promise<TrendPoint[]> | undefined;
@@ -330,11 +333,15 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     const locked = parsePackages(body.toString('utf8'));
     if (locked === null) return fail(res, 400, 'invalid request body');
 
+    const mine = perClient.get(client) ?? 0;
+    if (mine >= MAX_REPORTS_PER_CLIENT) return fail(res, 429, 'too many requests in progress');
     if (inFlight >= MAX_REPORTS_IN_FLIGHT) return fail(res, 503, 'server busy, try again shortly', { 'retry-after': '5' });
     inFlight++;
+    perClient.set(client, mine + 1);
     // Aborted when the client goes away or the deadline passes; lookups not yet started are then skipped.
     const abort = new AbortController();
     const { signal } = abort;
+    const budgetKey = ipKey(clientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined), 56);
     const onClose = () => {
       if (!res.writableFinished) abort.abort();
     };
@@ -342,7 +349,8 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     const deadline = setTimeout(() => abort.abort(), deadlineMs);
     try {
       const uncached = locked.filter((p) => !(facts.has?.(p.name, p.version) ?? false)).length;
-      if (!charge(client, uncached)) return fail(res, 429, 'too many new packages, try again later');
+      // The lookup budget is keyed on the wider IPv6 prefix so a /56 cannot multiply it.
+      if (!charge(budgetKey, uncached)) return fail(res, 429, 'too many new packages, try again later');
 
       const stopped = new Promise<void>((resolve) => {
         if (signal.aborted) resolve();
@@ -373,9 +381,13 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
       const history = await historyFor(locked.length, base.packages);
       sendJson(res, 200, { ...base, history });
     } finally {
+      abort.abort(); // stops any worker still queued, e.g. after a lookup threw
       clearTimeout(deadline);
       res.off('close', onClose);
       inFlight--;
+      const left = (perClient.get(client) ?? 1) - 1;
+      if (left > 0) perClient.set(client, left);
+      else perClient.delete(client);
     }
   }
 

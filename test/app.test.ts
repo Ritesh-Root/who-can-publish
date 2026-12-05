@@ -39,6 +39,7 @@ type Opts = {
   staticRoot?: string;
   hasCached?: Set<string>; // "name@version" the facts client reports as cached
   blockNames?: Set<string>; // facts.version for these names waits for release()
+  throwNames?: Set<string>; // facts.version throws for these
   blockCollabNames?: Set<string>; // same for facts.collaborators
   hang?: boolean; // every store promise never settles
   deadlineMs?: number;
@@ -56,6 +57,7 @@ async function start(o: Opts = {}) {
     ...(o.hasCached ? { has: (n: string, v: string) => o.hasCached!.has(`${n}@${v}`) } : {}),
     async version(name, version) {
       factCalls.push(`v:${name}@${version}`);
+      if (o.throwNames?.has(name)) throw new Error('boom');
       if (o.blockNames?.has(name)) await gate;
       if (o.notFound?.has(name)) return 'not-found';
       if (o.failed?.has(name)) return 'failed';
@@ -693,4 +695,70 @@ test('R32: when no package made it into the report, history is unavailable, not 
       assert.deepEqual(s.enqueued, []);
     });
   }
+});
+
+test('R34: at most 2 report requests in progress per client; the 3rd gets 429 before any lookup', async () => {
+  await withServer({ blockNames: new Set(['p0']) }, async (s) => {
+    const same = { 'x-forwarded-for': '9.9.9.1' };
+    const running = [s.post({ packages: many(1) }, same), s.post({ packages: many(1) }, same)];
+    await until(() => s.factCalls.length === 2);
+    const third = await s.post({ packages: many(1, 'q') }, same);
+    assert.equal(third.status, 429);
+    assert.equal(await third.text(), '{"error":"too many requests in progress"}');
+    assert.equal(s.factCalls.length, 2, 'no lookup for the refused request');
+    // Another client is unaffected, and so is the same /64.
+    const other = s.post({ packages: many(1, 'o') }, { 'x-forwarded-for': '9.9.9.2' });
+    assert.equal((await other).status, 200);
+    assert.equal((await s.post({ packages: many(1, 'r') }, { 'x-forwarded-for': '2001:db8::1' })).status, 200);
+    s.release();
+    for (const r of await Promise.all(running)) assert.equal(r.status, 200);
+    assert.equal((await s.post({ packages: many(1, 's') }, same)).status, 200);
+  });
+});
+
+test('R34: every exit path releases the per-client slot', async () => {
+  await withServer({}, async (s) => {
+    assert.equal((await s.post({ packages: many(5000) })).status, 200); // spends the whole budget
+    for (let i = 0; i < 4; i++) {
+      const r = await s.post({ packages: many(1, `x${i}`) });
+      assert.equal(r.status, 429);
+      assert.equal(await r.text(), '{"error":"too many new packages, try again later"}', `refusal ${i + 1}`);
+    }
+  });
+});
+
+test('R35: the lookup budget keys IPv6 on the /56 while rate limits stay per /64', async () => {
+  assert.equal(ipKey('2001:db8:1:200::1', 56), ipKey('2001:db8:1:2ff:aaaa::9', 56));
+  assert.notEqual(ipKey('2001:db8:1:200::1', 56), ipKey('2001:db8:1:300::1', 56));
+  assert.notEqual(ipKey('2001:db8:1:200::1', 56), ipKey('2001:db8:2:200::1', 56));
+  assert.notEqual(ipKey('2001:db8:1:200::1'), ipKey('2001:db8:1:201::1'));
+  assert.equal(ipKey('::ffff:1.2.3.4', 56), '1.2.3.4');
+  assert.equal(ipKey('1.2.3.4', 56), '1.2.3.4');
+  await withServer({}, async (s) => {
+    const a = { 'x-forwarded-for': '2001:db8:1:200::1' };
+    const b = { 'x-forwarded-for': '2001:db8:1:201::1' }; // same /56, different /64
+    assert.equal((await s.post({ packages: many(5000) }, a)).status, 200);
+    for (let i = 0; i < 9; i++) assert.equal((await s.post({ packages: [] }, a)).status, 200);
+    assert.equal(await (await s.post({ packages: [] }, a)).text(), '{"error":"rate limit exceeded"}');
+    // B has its own rate counter (so no rate-limit answer) but shares A's spent budget.
+    const refused = await s.post({ packages: many(1, 'n') }, b);
+    assert.equal(refused.status, 429);
+    assert.equal(await refused.text(), '{"error":"too many new packages, try again later"}');
+    assert.equal((await s.post({ packages: [] }, b)).status, 200);
+    // A different /56 has a fresh budget.
+    assert.equal((await s.post({ packages: many(1, 'm') }, { 'x-forwarded-for': '2001:db8:1:300::1' })).status, 200);
+  });
+});
+
+test('a lookup that throws ends the request with 500 and stops the remaining lookups', async () => {
+  const blocked = new Set(many(40).map((p) => p.name));
+  blocked.delete('p0');
+  await withServer({ throwNames: new Set(['p0']), blockNames: blocked }, async (s) => {
+    const res = await s.post({ packages: many(40) });
+    assert.equal(res.status, 500);
+    assert.equal(await res.text(), '{"error":"internal error"}');
+    s.release();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(s.factCalls.length, 16, 'workers stopped once the request failed');
+  });
 });

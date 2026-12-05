@@ -77,6 +77,10 @@ export function cachedFacts(
   return {
     version: (name, version) => cached(versionKey(name, version), Infinity, () => inner.version(name, version)),
     collaborators: (name) => cached(`c\0${name}`, COLLAB_TTL, () => inner.collaborators(name)),
-    has: (name, version) => fresh(cache, versionKey(name, version)) !== undefined,
+    // True when version() would answer from cache, a fact or a remembered 404.
+    has: (name, version) => {
+      const key = versionKey(name, version);
+      return fresh(cache, key) !== undefined || fresh(missing, key) !== undefined;
+    },
   };
 }
