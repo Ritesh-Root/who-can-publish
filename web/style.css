@@ -1,0 +1,931 @@
+/* who-can-publish report page: a freight manifest printed by a terminal. */
+
+@font-face {
+  font-family: "Big Shoulders";
+  src: url("/fonts/big-shoulders.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/jetbrains-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  color-scheme: dark;
+  --ink: #100f0d;
+  --ink-2: #1a1815;
+  --rule: #3a352e;
+  --paper: #ece4d3;
+  --muted: #a39a87;
+  --signal: #ef4b3f;
+  --npm-red: #cb3837;
+  --seal: #8fd3c7;
+  --amber: #e8b04a;
+
+  --display: "Big Shoulders", "Arial Narrow", sans-serif-condensed, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+
+  --t-label: 0.75rem;
+  --t-small: 0.875rem;
+  --t-body: 1rem;
+  --t-md: 1.25rem;
+  --t-lg: 2rem;
+  --t-xl: 3.5rem;
+
+  --gutter: clamp(1rem, 4vw, 3rem);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+/* Layout rules below set display on elements that are also toggled with the hidden attribute. */
+[hidden] {
+  display: none !important;
+}
+
+body {
+  margin: 0;
+  background: var(--ink);
+  color: var(--paper);
+  font: 400 var(--t-body) / 1.6 var(--mono);
+  font-variant-numeric: tabular-nums;
+  -webkit-text-size-adjust: 100%;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd,
+figure {
+  margin: 0;
+}
+
+a {
+  color: var(--paper);
+  text-underline-offset: 0.2em;
+  text-decoration-color: var(--muted);
+}
+
+a:hover {
+  color: var(--seal);
+  text-decoration-color: currentColor;
+}
+
+:where(a, button, input):focus-visible {
+  outline: 2px solid var(--paper);
+  outline-offset: 3px;
+}
+
+code {
+  font-family: var(--mono);
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Hidden even while focused: the drop zone around it draws the focus ring. */
+.file-input {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+}
+
+/* Page frame: one column, generous left gutter. */
+.masthead,
+main,
+.footer {
+  max-width: 72rem;
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+/* ---------- masthead ---------- */
+
+.masthead {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: end;
+  gap: 1rem 2rem;
+  padding-block: 2rem 1rem;
+}
+
+.product {
+  font-size: var(--t-md);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.product::before {
+  content: "$ " / "";
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.tagline {
+  color: var(--muted);
+  font-size: var(--t-small);
+  max-width: 52ch;
+}
+
+.cli {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.cli-label,
+.gate-tag,
+.stat-label,
+.sec-head,
+.manifest th[scope="col"],
+.signal-kind,
+.gate-server span,
+.flow-label {
+  font-size: var(--t-label);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.75rem;
+  border: 1px solid var(--rule);
+  padding: 0.25rem 0.25rem 0.25rem 0.75rem;
+  font-size: var(--t-small);
+}
+
+.copy {
+  min-block-size: 2rem;
+  min-inline-size: 2rem;
+  padding-inline: 0.75rem;
+  border: 1px solid var(--rule);
+  background: var(--ink-2);
+  color: var(--paper);
+  font: 600 var(--t-label) / 1 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+
+.copy:hover {
+  border-color: var(--muted);
+}
+
+.copy-tip {
+  position: absolute;
+  inset-block-start: calc(100% + 0.25rem);
+  inset-inline-end: 0;
+  font-size: var(--t-label);
+  color: var(--seal);
+}
+
+/* ---------- sections ---------- */
+
+main {
+  counter-reset: sec;
+}
+
+.sec {
+  counter-increment: sec;
+  padding-block: 2.5rem 1rem;
+}
+
+.sec-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  margin-block-end: 1.5rem;
+  font-weight: 400;
+}
+
+.sec-head::after {
+  content: "";
+  flex: 1;
+  align-self: center;
+  border-top: 1px solid var(--rule);
+  min-width: 2rem;
+}
+
+.sec-num::before {
+  content: counter(sec, decimal-leading-zero);
+  font: 800 var(--t-lg) / 1 var(--display);
+  color: var(--paper);
+  letter-spacing: 0;
+}
+
+.sec-intro {
+  color: var(--muted);
+  font-size: var(--t-small);
+  max-width: 68ch;
+  margin-block-end: 1.25rem;
+}
+
+.empty {
+  color: var(--muted);
+  font-size: var(--t-small);
+}
+
+/* ---------- signature 1: the customs gate ---------- */
+
+.gate {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 11rem 6rem;
+  align-items: center;
+  gap: 0;
+}
+
+.gate-browser {
+  position: relative;
+}
+
+.gate-tag {
+  position: absolute;
+  inset-block-start: -0.6rem;
+  inset-inline-start: 1rem;
+  padding-inline: 0.5rem;
+  background: var(--ink);
+  line-height: 1.2;
+  z-index: 1;
+}
+
+.drop {
+  position: relative;
+  display: grid;
+  gap: 0.5rem;
+  align-content: center;
+  min-block-size: 12rem;
+  padding: 2.5rem 1.5rem;
+  border: 1px dashed var(--muted);
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.drop:hover {
+  border-color: var(--paper);
+}
+
+.drop[data-over] {
+  border-style: solid;
+  border-color: var(--paper);
+  background: var(--ink-2);
+}
+
+.drop:has(input:focus-visible) {
+  outline: 2px solid var(--paper);
+  outline-offset: 4px;
+}
+
+.drop-main {
+  font-size: var(--t-md);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.drop-main code {
+  white-space: nowrap;
+  color: var(--paper);
+  background: var(--ink-2);
+  border: 1px solid var(--rule);
+  padding: 0 0.35em;
+  font-weight: 700;
+}
+
+.drop-sub {
+  color: var(--muted);
+  font-size: var(--t-small);
+}
+
+.gate-flow {
+  display: grid;
+  gap: 1.75rem;
+  padding-inline: 0.75rem;
+}
+
+.flow {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.25rem;
+}
+
+.flow-line {
+  display: block;
+  height: 0;
+  border-top: 1px solid var(--paper);
+  position: relative;
+}
+
+.flow-pass .flow-line::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: -1px;
+  inset-block-start: -5px;
+  border-block: 4.5px solid transparent;
+  border-inline-start: 8px solid var(--paper);
+}
+
+.flow-pass .flow-label {
+  color: var(--seal);
+}
+
+.flow-stop .flow-line {
+  width: 45%;
+  border-top-style: dashed;
+  border-top-color: var(--muted);
+}
+
+.flow-x {
+  position: absolute;
+  inset-inline-start: calc(45% + 0.15rem);
+  inset-block-end: -0.7rem;
+  color: var(--signal);
+  font-size: var(--t-md);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.gate-server {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  min-block-size: 7rem;
+  border: 1px solid var(--rule);
+  background: var(--ink-2);
+}
+
+.keyring {
+  display: none;
+}
+
+/* The key ring needs room beside a full-size drop zone, so it appears from 64rem. */
+@media (min-width: 64rem) {
+  .gate {
+    grid-template-columns: minmax(0, 1fr) 11rem 6rem minmax(9rem, 14rem);
+  }
+
+  .keyring {
+    display: block;
+    width: 100%;
+    height: auto;
+    padding-inline-start: 1.5rem;
+    mix-blend-mode: lighten; /* the image's black ground takes the page ink */
+  }
+}
+
+@media (max-width: 40rem) {
+  .gate {
+    grid-template-columns: minmax(0, 1fr) 5.5rem;
+    row-gap: 1.25rem;
+  }
+
+  .gate-browser {
+    grid-column: 1 / -1;
+  }
+
+  .gate-flow {
+    padding-inline: 0 0.75rem;
+  }
+
+  .gate-server {
+    min-block-size: 5rem;
+  }
+}
+
+.privacy {
+  margin-block-start: 1rem;
+  font-size: var(--t-small);
+  max-width: 68ch;
+}
+
+.status:not(:empty) {
+  margin-block-start: 0.75rem;
+  color: var(--muted);
+  font-size: var(--t-small);
+}
+
+.error:not(:empty) {
+  margin-block-start: 1rem;
+  padding: 0.75rem 1rem;
+  border-block: 1px solid var(--signal);
+  color: var(--signal);
+  font-size: var(--t-small);
+  max-width: 72ch;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- signature 2: the key-ring headline ---------- */
+
+.headline {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.numeral {
+  font: 900 clamp(5rem, 18vw, 14rem) / 0.82 var(--display);
+  color: var(--npm-red);
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+.headline-text {
+  font-size: clamp(var(--t-md), 3vw, var(--t-lg));
+  font-weight: 600;
+  line-height: 1.2;
+  max-width: 28ch;
+}
+
+@media (min-width: 48rem) {
+  .headline {
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: end;
+    column-gap: 2rem;
+  }
+
+  .headline-text {
+    padding-block-end: 0.4em;
+  }
+}
+
+.barcode {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 2px;
+  margin-block: 1.5rem 1rem;
+}
+
+.bar {
+  width: 2px;
+  height: 3rem;
+  background: var(--paper);
+}
+
+.bar.bot {
+  background: var(--muted);
+  height: 2rem;
+  align-self: end;
+}
+
+.sub {
+  color: var(--muted);
+  font-size: var(--t-small);
+}
+
+.sub + .sub {
+  margin-block-start: 0.25rem;
+}
+
+/* ---------- stats row ---------- */
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+  border-block: 1px solid var(--rule);
+  overflow: hidden; /* clips the outer edges of the cell rules below */
+}
+
+/* Every cell draws its left and top rule; the -1px margins push the outermost ones under the clip. */
+.stat {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: start;
+  gap: 0.35rem;
+  margin: -1px 0 0 -1px;
+  padding: clamp(0.9rem, 2vw, 1.25rem);
+  border-inline-start: 1px solid var(--rule);
+  border-block-start: 1px solid var(--rule);
+}
+
+.stat-value {
+  font: 800 var(--t-xl) / 0.9 var(--display);
+  color: var(--paper);
+}
+
+.stat-label {
+  line-height: 1.45;
+}
+
+.stat-seal .stat-value {
+  color: var(--seal);
+}
+
+.stat-signal .stat-value {
+  color: var(--signal);
+}
+
+.stat-warn .stat-value {
+  color: var(--amber);
+}
+
+/* ---------- signature 3: the manifest table ---------- */
+
+.manifest {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--t-small);
+}
+
+.manifest thead th {
+  background: var(--ink-2);
+  text-align: start;
+  font-weight: 500;
+  padding: 0.6rem 0.75rem;
+  border-block: 1px solid var(--rule);
+}
+
+.manifest td,
+.manifest tbody th {
+  padding: 0.7rem 0.75rem;
+  border-bottom: 1px solid var(--rule);
+  text-align: start;
+  vertical-align: middle;
+}
+
+.m-pkg {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.m-ver {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.m-accounts {
+  white-space: nowrap;
+}
+
+.m-acc {
+  display: inline-flex;
+  align-items: center;
+}
+
+.m-count {
+  display: inline-block;
+  min-width: 3.5ch;
+  font: 800 var(--t-md) / 1 var(--display);
+}
+
+.m-bar {
+  display: inline-block;
+  vertical-align: middle;
+  height: 0.4rem;
+  width: calc(var(--w, 0) * 9rem);
+  min-width: 2px;
+  margin-inline-start: 0.5rem;
+  background: var(--npm-red);
+}
+
+.m-publisher {
+  overflow-wrap: break-word;
+}
+
+.m-how {
+  white-space: nowrap;
+}
+
+.stamp {
+  display: inline-block;
+  padding: 0.1rem 0.4rem;
+  border: 1.5px solid currentColor;
+  font-size: 0.6875rem;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  line-height: 1.3;
+  rotate: -2deg;
+}
+
+.stamp + .stamp {
+  margin-inline-start: 0.5rem;
+}
+
+.stamp-token {
+  color: var(--signal);
+}
+
+.stamp-oidc {
+  color: var(--seal);
+}
+
+.stamp-prov {
+  color: var(--seal);
+  border-style: dashed;
+  rotate: 1.5deg;
+}
+
+@media (max-width: 40rem) {
+  .manifest thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .manifest,
+  .manifest tbody {
+    display: block;
+  }
+
+  .m-bar {
+    width: calc(var(--w, 0) * 6rem);
+  }
+
+  .manifest tbody tr {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.4rem 1rem;
+    padding-block: 0.9rem;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .manifest tbody th,
+  .manifest td {
+    display: contents;
+    padding: 0;
+    border: 0;
+  }
+
+  .manifest tbody th.m-pkg {
+    display: block;
+    grid-column: 1 / -1;
+    font-size: var(--t-body);
+  }
+
+  .manifest td::before {
+    content: attr(data-label);
+    font-size: var(--t-label);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    align-self: center;
+  }
+
+  .m-accounts > *,
+  .m-how > * {
+    justify-self: start;
+  }
+}
+
+/* ---------- history ---------- */
+
+.history {
+  position: relative;
+  overflow: hidden;
+  padding: 1.25rem 1.25rem 1.25rem;
+  border: 1px solid var(--rule);
+  background: var(--ink-2);
+}
+
+.history-msg {
+  max-width: 72ch;
+}
+
+.history[data-tone="pending"] .history-msg {
+  color: var(--amber);
+}
+
+.history[data-tone="unavailable"] .history-msg {
+  color: var(--muted);
+}
+
+.scan {
+  display: none;
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  width: 30%;
+  height: 2px;
+  background: var(--amber);
+}
+
+.history[data-scanning="true"] .scan {
+  display: block;
+
+  @media (prefers-reduced-motion: no-preference) {
+    animation: scan 1.6s linear infinite;
+  }
+}
+
+@keyframes scan {
+  from {
+    translate: -100% 0;
+  }
+
+  to {
+    translate: 340% 0;
+  }
+}
+
+.signals:not(:empty) {
+  list-style: none;
+  padding: 0;
+  margin-block-start: 1rem;
+  border-top: 1px solid var(--rule);
+}
+
+.signal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 1rem;
+  padding-block: 0.6rem;
+  border-bottom: 1px solid var(--rule);
+  font-size: var(--t-small);
+}
+
+.signal-kind {
+  color: var(--signal);
+  min-width: 18ch;
+}
+
+.signal-pkg {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.signal-by {
+  color: var(--muted);
+}
+
+/* ---------- install scripts ---------- */
+
+.scripts {
+  list-style: none;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.script-pkg {
+  padding: 0.2rem 0.6rem;
+  border: 1px solid var(--rule);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- fixes ---------- */
+
+.fixes {
+  padding-inline-start: 3.5rem;
+}
+
+.fix {
+  padding-block: 1.25rem;
+  border-bottom: 1px solid var(--rule);
+}
+
+.fix:first-child {
+  border-top: 1px solid var(--rule);
+}
+
+.fix::marker {
+  content: counter(list-item, decimal-leading-zero) "  ";
+  font-family: var(--display);
+  font-weight: 800;
+  font-size: var(--t-md);
+  color: var(--muted);
+}
+
+.fix-title {
+  font-size: var(--t-md);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.fix-setting {
+  display: inline-block;
+  margin-block-start: 0.6rem;
+  padding: 0.15rem 0.6rem;
+  color: var(--seal);
+  background: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.fix-detail {
+  margin-block: 0.6rem;
+  font-size: var(--t-small);
+  max-width: 72ch;
+}
+
+.fix-link {
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 40rem) {
+  .fixes {
+    padding-inline-start: 2.5rem;
+  }
+}
+
+/* ---------- trend ---------- */
+
+.trend {
+  display: grid;
+  gap: 1rem;
+}
+
+.trend-svg {
+  display: block;
+  width: 100%;
+  height: clamp(8rem, 18vw, 13rem);
+  overflow: visible;
+}
+
+.trend-svg .axis {
+  stroke: var(--rule);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.trend-line {
+  fill: none;
+  stroke: var(--seal);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.trend-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 1.5rem;
+  margin-block-start: 0.75rem;
+}
+
+.trend-last {
+  font: 800 var(--t-xl) / 1 var(--display);
+  color: var(--seal);
+}
+
+.trend-meta {
+  color: var(--muted);
+  font-size: var(--t-small);
+}
+
+.trend-caption {
+  color: var(--muted);
+  font-size: var(--t-small);
+  max-width: 68ch;
+}
+
+/* ---------- footer ---------- */
+
+.footer {
+  /* rule spans the text column only, not the gutters */
+  width: min(72rem - 2 * var(--gutter), 100% - 2 * var(--gutter));
+  padding-inline: 0;
+  display: grid;
+  gap: 0.5rem;
+  margin-block-start: 3rem;
+  padding-block: 1.5rem 3rem;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: var(--t-small);
+}
+
+.footer p {
+  max-width: 72ch;
+}
+
+/* Single-column stats: cells sit flush with the text column. */
+@media (max-width: 21rem) {
+  .stat {
+    padding-inline: 0;
+  }
+}
