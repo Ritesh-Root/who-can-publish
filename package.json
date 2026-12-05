@@ -18,7 +18,7 @@
     "url": "git+https://github.com/OWNER/who-can-publish.git"
   },
   "scripts": {
-    "build": "tsc -p .",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p . --noEmit",
     "test": "node --test \"test/**/*.test.ts\""
   },

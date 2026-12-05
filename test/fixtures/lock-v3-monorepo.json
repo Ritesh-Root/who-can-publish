@@ -9,6 +9,10 @@
       "version": "1.0.0",
       "workspaces": ["packages/*"]
     },
+    "packages/my-app-lib": {
+      "name": "my-app-lib",
+      "version": "1.0.0"
+    },
     "node_modules/my-app-lib": {
       "resolved": "packages/my-app-lib",
       "link": true

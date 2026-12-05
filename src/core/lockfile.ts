@@ -32,7 +32,8 @@ export function parseLockfile(text: string): ParsedLockfile {
   const skipped = { nonRegistry: 0, bundled: 0, invalid: 0 };
 
   for (const [path, entry] of Object.entries(root.packages)) {
-    if (path === '') continue;
+    // workspace sources and the root entry live outside node_modules and are not installed packages
+    if (!path.startsWith(NM) && !path.includes(`/${NM}`)) continue;
     if (!isObject(entry)) {
       skipped.invalid++;
       continue;
@@ -41,7 +42,9 @@ export function parseLockfile(text: string): ParsedLockfile {
       skipped.bundled++;
       continue;
     }
-    if (entry.link === true || typeof entry.resolved !== 'string' || !entry.resolved.startsWith(REGISTRY_PREFIX)) {
+    // a missing `resolved` is a registry dep (npm omits it when omit-lockfile-registry-resolved is set)
+    const resolved = entry.resolved;
+    if (entry.link === true || (resolved !== undefined && !(typeof resolved === 'string' && resolved.startsWith(REGISTRY_PREFIX)))) {
       skipped.nonRegistry++;
       continue;
     }

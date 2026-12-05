@@ -43,6 +43,23 @@ test('entries with a bad name or version count as invalid', () => {
   assert.deepEqual(parsed.skipped, { nonRegistry: 0, bundled: 0, invalid: 4 });
 });
 
+test('workspace sources outside node_modules are ignored and never counted', () => {
+  const lock = { lockfileVersion: 3, packages: { '': {}, 'packages/x': { name: 'x', version: '1.0.0' }, 'apps/web/node_modules/y': { version: '2.0.0' } } };
+  const parsed = parseLockfile(JSON.stringify(lock));
+  assert.deepEqual(parsed.packages, [{ name: 'y', version: '2.0.0', hasInstallScript: false }]);
+  assert.deepEqual(parsed.skipped, { nonRegistry: 0, bundled: 0, invalid: 0 });
+});
+
+test('node_modules entry with no resolved is a registry package', () => {
+  const lock = { lockfileVersion: 3, packages: { '': {}, 'node_modules/left-pad': { version: '1.3.0' }, 'node_modules/@s/p': { version: '1.0.0', hasInstallScript: true } } };
+  const parsed = parseLockfile(JSON.stringify(lock));
+  assert.deepEqual(parsed.packages, [
+    { name: 'left-pad', version: '1.3.0', hasInstallScript: false },
+    { name: '@s/p', version: '1.0.0', hasInstallScript: true },
+  ]);
+  assert.deepEqual(parsed.skipped, { nonRegistry: 0, bundled: 0, invalid: 0 });
+});
+
 test('lockfile v1 is rejected with a clear message', () => {
   assert.throws(() => parseLockfile(fixture('lock-v1.json')), (e: unknown) => {
     assert.ok(e instanceof LockfileError);

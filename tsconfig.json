@@ -10,7 +10,8 @@
     "verbatimModuleSyntax": true,
     "types": ["node"],
     "rootDir": ".",
-    "outDir": "dist"
+    "outDir": "dist",
+    "noEmit": true
   },
-  "include": ["src/**/*.ts", "web/**/*.ts"]
+  "include": ["src/**/*.ts", "web/**/*.ts", "test/**/*.ts"]
 }
