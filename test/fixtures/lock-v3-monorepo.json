@@ -1,0 +1,51 @@
+{
+  "name": "monorepo-fixture",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "monorepo-fixture",
+      "version": "1.0.0",
+      "workspaces": ["packages/*"]
+    },
+    "node_modules/my-app-lib": {
+      "resolved": "packages/my-app-lib",
+      "link": true
+    },
+    "node_modules/left-alias": {
+      "name": "real-pkg",
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/real-pkg/-/real-pkg-2.0.0.tgz"
+    },
+    "node_modules/gitdep": {
+      "version": "1.0.0",
+      "resolved": "git+https://github.com/example/gitdep.git#0123456789abcdef0123456789abcdef01234567"
+    },
+    "node_modules/filedep": {
+      "version": "1.0.0",
+      "resolved": "file:../vendor/filedep"
+    },
+    "node_modules/bundled-thing": {
+      "version": "1.4.2",
+      "inBundle": true
+    },
+    "node_modules/native-addon": {
+      "version": "3.1.0",
+      "resolved": "https://registry.npmjs.org/native-addon/-/native-addon-3.1.0.tgz",
+      "hasInstallScript": true
+    },
+    "node_modules/native-addon/node_modules/@scope/inner": {
+      "version": "0.2.0-beta.1",
+      "resolved": "https://registry.npmjs.org/@scope/inner/-/inner-0.2.0-beta.1.tgz"
+    },
+    "node_modules/shared-dep": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/shared-dep/-/shared-dep-1.0.0.tgz"
+    },
+    "node_modules/other-dep/node_modules/shared-dep": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/shared-dep/-/shared-dep-1.0.0.tgz"
+    }
+  }
+}
