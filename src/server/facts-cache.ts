@@ -1,4 +1,5 @@
 import type { Facts } from '../core/facts.ts';
+import type { VersionFacts } from '../core/types.ts';
 
 const HOUR = 3_600_000;
 const COLLAB_TTL = 24 * HOUR;
@@ -22,7 +23,7 @@ function put(map: Map<string, Entry>, key: string, entry: Entry, max: number): v
 export function cachedFacts(
   inner: Facts,
   opts: { now?: () => number; maxEntries?: number; maxNotFound?: number; concurrency?: number } = {},
-): Facts & { has(name: string, version: string): boolean } {
+): Facts & { peek(name: string, version: string): VersionFacts | 'not-found' | undefined } {
   const now = opts.now ?? Date.now;
   const maxEntries = opts.maxEntries ?? 50_000;
   const maxNotFound = opts.maxNotFound ?? 10_000;
@@ -77,10 +78,10 @@ export function cachedFacts(
   return {
     version: (name, version) => cached(versionKey(name, version), Infinity, () => inner.version(name, version)),
     collaborators: (name) => cached(`c\0${name}`, COLLAB_TTL, () => inner.collaborators(name)),
-    // True when version() would answer from cache, a fact or a remembered 404.
-    has: (name, version) => {
+    // The fresh cached version result (a fact or a remembered 404), or undefined. Never calls inner, never waits.
+    peek: (name, version) => {
       const key = versionKey(name, version);
-      return fresh(cache, key) !== undefined || fresh(missing, key) !== undefined;
+      return (fresh(cache, key) ?? fresh(missing, key))?.value as VersionFacts | 'not-found' | undefined;
     },
   };
 }

@@ -37,7 +37,8 @@ type Opts = {
   failed?: Set<string>;
   now?: () => number;
   staticRoot?: string;
-  hasCached?: Set<string>; // "name@version" the facts client reports as cached
+  peekCached?: Set<string>; // "name@version" the facts client reports as cached (peek returns a fact)
+  peekOnce?: boolean; // peek answers each key only once, as if the entry were evicted right after
   blockNames?: Set<string>; // facts.version for these names waits for release()
   throwNames?: Set<string>; // facts.version throws for these
   blockCollabNames?: Set<string>; // same for facts.collaborators
@@ -53,8 +54,18 @@ async function start(o: Opts = {}) {
   const gate = new Promise<void>((r) => (release = r));
   let trendCalls = 0;
   const never = <T>() => new Promise<T>(() => {});
-  const facts: Facts & { has?: (name: string, version: string) => boolean } = {
-    ...(o.hasCached ? { has: (n: string, v: string) => o.hasCached!.has(`${n}@${v}`) } : {}),
+  const peeked = new Set<string>();
+  const facts: Facts & { peek?: (name: string, version: string) => VersionFacts | 'not-found' | undefined } = {
+    ...(o.peekCached
+      ? {
+          peek: (n: string, v: string): VersionFacts | undefined => {
+            const key = `${n}@${v}`;
+            if (!o.peekCached!.has(key) || (o.peekOnce && peeked.has(key))) return undefined;
+            peeked.add(key);
+            return { name: n, version: v, publisher: 'cached', trusted: false, provenance: false, installScript: false };
+          },
+        }
+      : {}),
     async version(name, version) {
       factCalls.push(`v:${name}@${version}`);
       if (o.throwNames?.has(name)) throw new Error('boom');
@@ -569,8 +580,9 @@ test('R28a: uncached lookups are budgeted at 5,000 per rolling 10 minutes per cl
 
 test('R28a: cached packages are not charged, and each client has its own budget', async () => {
   const cached = new Set(many(5000).map((p) => `${p.name}@${p.version}`));
-  await withServer({ hasCached: cached }, async (s) => {
+  await withServer({ peekCached: cached }, async (s) => {
     for (let i = 0; i < 3; i++) assert.equal((await s.post({ packages: many(5000) })).status, 200);
+    assert.deepEqual(s.factCalls.filter((c) => c.startsWith('v:')), [], 'peeked packages never reach facts.version');
     assert.equal((await s.post({ packages: many(5000, 'new') })).status, 200); // charged 5,000, exactly the budget
     assert.equal((await s.post({ packages: many(1, 'more') })).status, 429);
     assert.equal((await s.post({ packages: many(1, 'more') }, { 'x-forwarded-for': '8.8.8.8' })).status, 200);
@@ -760,5 +772,46 @@ test('a lookup that throws ends the request with 500 and stops the remaining loo
     s.release();
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(s.factCalls.length, 16, 'workers stopped once the request failed');
+  });
+});
+
+test('R36a: the in-flight cap is keyed like the budget: two /64s in one /56 share 2 slots', async () => {
+  await withServer({ blockNames: new Set(['p0', 'q0']) }, async (s) => {
+    const a = { 'x-forwarded-for': '2001:db8:1:200::1' };
+    const b = { 'x-forwarded-for': '2001:db8:1:201::1' }; // same /56, different /64
+    const running = [s.post({ packages: many(1) }, a), s.post({ packages: many(1, 'q') }, b)];
+    await until(() => s.factCalls.length === 2);
+    for (const h of [a, b]) {
+      const refused = await s.post({ packages: many(1, 'r') }, h);
+      assert.equal(refused.status, 429);
+      assert.equal(await refused.text(), '{"error":"too many requests in progress"}');
+    }
+    assert.equal(s.factCalls.length, 2);
+    // A different /56 still gets through.
+    assert.equal((await s.post({ packages: many(1, 's') }, { 'x-forwarded-for': '2001:db8:1:300::1' })).status, 200);
+    s.release();
+    for (const r of await Promise.all(running)) assert.equal(r.status, 200);
+    assert.equal((await s.post({ packages: many(1, 't') }, a)).status, 200);
+  });
+});
+
+test('R36b: a package peeked at charge time is used as peeked, even if the cache lost it before the lookup', async () => {
+  const cached = new Set(['p0@1.0.0', 'p1@1.0.0']);
+  await withServer({ peekCached: cached, peekOnce: true }, async (s) => {
+    const res = await s.post({ packages: many(3) });
+    assert.equal(res.status, 200);
+    const report = (await res.json()) as Report;
+    assert.deepEqual(report.packages.map((p) => [p.name, p.publisher]), [['p0', 'cached'], ['p1', 'cached'], ['p2', 'pub']]);
+    assert.deepEqual(s.factCalls.filter((c) => c.startsWith('v:')), ['v:p2@1.0.0'], 'only the unpeeked package reaches facts.version');
+  });
+});
+
+test('R36b: only packages without a peeked result are charged', async () => {
+  const cached = new Set(many(4000).map((p) => `${p.name}@${p.version}`));
+  await withServer({ peekCached: cached, peekOnce: true }, async (s) => {
+    // 4,000 peeked + 1,000 new = 1,000 charged; a second client-sized batch of 4,000 new still fits.
+    assert.equal((await s.post({ packages: [...many(4000), ...many(1000, 'n')] })).status, 200);
+    assert.equal((await s.post({ packages: many(4000, 'm') })).status, 200);
+    assert.equal((await s.post({ packages: many(1, 'z') })).status, 429);
   });
 });

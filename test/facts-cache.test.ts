@@ -121,21 +121,35 @@ test('a slot is released when the inner call throws', async () => {
   assert.equal(n, 2);
 });
 
-test('R28a: has() is true when the version lookup is answered from cache (fact or not-found)', async () => {
+test('R36b: peek() returns the fresh cached version result (fact or not-found) without an inner call', async () => {
+  let calls = 0;
   const f = cachedFacts({
-    version: async (n, v) => (n === 'gone' ? 'not-found' : n === 'bad' ? 'failed' : vf(n, v)),
+    version: async (n, v) => (calls++, n === 'gone' ? 'not-found' : n === 'bad' ? 'failed' : vf(n, v)),
     collaborators: async () => ['x'],
   });
-  assert.equal(f.has('p', '1.0.0'), false);
+  assert.equal(f.peek('p', '1.0.0'), undefined);
   await f.version('p', '1.0.0');
   await f.version('gone', '1.0.0');
   await f.version('bad', '1.0.0');
   await f.collaborators('q');
-  assert.equal(f.has('p', '1.0.0'), true);
-  assert.equal(f.has('p', '1.0.1'), false);
-  assert.equal(f.has('gone', '1.0.0'), true, 'a cached 404 is answered without a registry call');
-  assert.equal(f.has('bad', '1.0.0'), false);
-  assert.equal(f.has('q', '1.0.0'), false);
+  const before = calls;
+  assert.deepEqual(f.peek('p', '1.0.0'), vf('p', '1.0.0'));
+  assert.equal(f.peek('p', '1.0.1'), undefined);
+  assert.equal(f.peek('gone', '1.0.0'), 'not-found');
+  assert.equal(f.peek('bad', '1.0.0'), undefined);
+  assert.equal(f.peek('q', '1.0.0'), undefined);
+  assert.equal(calls, before);
+});
+
+test('R36b: a peeked value stays valid after the cache evicts it, and peek does not use the in-flight limiter', async () => {
+  let calls = 0;
+  const f = cachedFacts({ version: async (n, v) => (calls++, vf(n, v)), collaborators: async () => ['x'] }, { maxEntries: 1, concurrency: 1 });
+  await f.version('a', '1.0.0');
+  const held = f.peek('a', '1.0.0');
+  await f.version('b', '1.0.0'); // evicts a
+  assert.deepEqual(held, vf('a', '1.0.0'));
+  assert.equal(f.peek('a', '1.0.0'), undefined);
+  assert.equal(calls, 2);
 });
 
 test('R28d: not-found entries live in their own bounded cache and never evict facts', async () => {
@@ -188,12 +202,12 @@ test('R28e: concurrent identical lookups share one inner call; a failure is not 
   assert.equal(calls, 4);
 });
 
-test('has() turns false again when a cached not-found expires', async () => {
+test('peek() stops returning a cached not-found once it expires', async () => {
   let t = 0;
   const f = cachedFacts({ version: async () => 'not-found', collaborators: async () => 'not-found' }, { now: () => t });
   await f.version('gone', '1.0.0');
   t += HOUR - 1;
-  assert.equal(f.has('gone', '1.0.0'), true);
+  assert.equal(f.peek('gone', '1.0.0'), 'not-found');
   t += 1;
-  assert.equal(f.has('gone', '1.0.0'), false);
+  assert.equal(f.peek('gone', '1.0.0'), undefined);
 });
