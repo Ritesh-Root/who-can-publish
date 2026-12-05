@@ -9,7 +9,7 @@ import { parseLockfile } from '../src/core/lockfile.ts';
 import { createBackfill } from '../src/server/backfill.ts';
 import { pgStore } from '../src/server/store.ts';
 
-const run = promisify(execFile);
+const run_: Run = promisify(execFile);
 
 export const TEMPLATES: string[][] = [
   ['next', 'react', 'react-dom'],
@@ -31,43 +31,69 @@ export type SeedDeps = {
   templates: string[][];
   lockfileFor(deps: string[]): Promise<string>;
   backfill: { enqueue(names: string[]): void; idle(): Promise<void> };
+  /** How many of these names have history stored now. */
+  saved(names: string[]): Promise<number>;
   refresh(): Promise<void>;
   log(line: string): void;
 };
 
-export async function runSeed(deps: SeedDeps): Promise<{ templates: number; failed: number; names: number }> {
+export async function runSeed(deps: SeedDeps): Promise<{ templates: number; failed: number; enqueued: number; saved: number }> {
   const names = new Set<string>();
   let failed = 0;
   for (const template of deps.templates) {
     try {
-      for (const p of parseLockfile(await deps.lockfileFor(template)).packages) names.add(p.name);
+      const parsed = parseLockfile(await deps.lockfileFor(template));
+      // Packages from another registry are skipped by the parser; a partial tree would look like success.
+      if (parsed.skipped.nonRegistry > 0) throw new Error('non-registry packages');
+      for (const p of parsed.packages) names.add(p.name);
     } catch {
       failed++; // npm stderr and parse errors can name packages, so only the count survives
     }
   }
-  const result = { templates: deps.templates.length, failed, names: names.size };
-  deps.log(`templates ${result.templates}, failed ${failed}, packages ${names.size}`);
-  if (failed === deps.templates.length) throw new Error('all templates failed');
-
   const all = [...names];
+  const total = deps.templates.length;
+  if (failed === total) {
+    deps.log(`templates ${total}, failed ${failed}, enqueued 0, saved 0`);
+    throw new Error('all templates failed');
+  }
+
   for (let i = 0; i < all.length; i += SLICE) {
     deps.backfill.enqueue(all.slice(i, i + SLICE));
     await deps.backfill.idle();
   }
+  // The backfill does not retry 429s, 5xx or timeouts, so report what actually landed.
+  const saved = await deps.saved(all);
+  deps.log(`templates ${total}, failed ${failed}, enqueued ${all.length}, saved ${saved}`);
   await deps.refresh();
-  return result;
+  return { templates: total, failed, enqueued: all.length, saved };
 }
 
-/** Resolves the full dependency tree with npm, without installing or running any package script. */
-async function npmLockfile(deps: string[]): Promise<string> {
+type Run = (
+  cmd: string,
+  args: string[],
+  opts: { cwd: string; env: Record<string, string>; timeout: number; maxBuffer: number },
+) => Promise<unknown>;
+
+const REGISTRY = 'https://registry.npmjs.org/';
+
+/**
+ * Resolves the full dependency tree with npm, without installing or running any package script.
+ * npm gets an empty config and a minimal env: the operator's ~/.npmrc (scoped registries, tokens) and
+ * everything in .env (DATABASE_URL) stay out of it.
+ */
+export async function npmLockfile(deps: string[], run: Run = run_): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'wcp-seed-'));
   try {
+    const rc = join(dir, '.npmrc');
+    await writeFile(rc, '');
     await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'seed-template', version: '1.0.0', private: true }));
-    await run('npm', ['i', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund', ...deps], {
-      cwd: dir,
-      timeout: 300_000,
-      maxBuffer: 10 * 1024 * 1024,
-    });
+    const env: Record<string, string> = { HOME: dir, npm_config_cache: join(dir, 'cache') };
+    if (process.env.PATH) env.PATH = process.env.PATH;
+    await run(
+      'npm',
+      ['i', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund', `--userconfig=${rc}`, `--globalconfig=${rc}`, `--registry=${REGISTRY}`, ...deps],
+      { cwd: dir, env, timeout: 300_000, maxBuffer: 10 * 1024 * 1024 },
+    );
     return await readFile(join(dir, 'package-lock.json'), 'utf8');
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -89,14 +115,19 @@ if (import.meta.main) {
   } catch {
     die('DATABASE_URL is not usable', 2);
   }
-  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
-  const userAgent = `who-can-publish/${pkg.version} (+https://github.com/OWNER/who-can-publish)`;
-  const backfill = createBackfill({ store, userAgent, concurrency: 2 });
   try {
+    const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+    const userAgent = `who-can-publish/${pkg.version} (+https://github.com/OWNER/who-can-publish)`;
+    const backfill = createBackfill({ store, userAgent, concurrency: 2 });
     await runSeed({
       templates: TEMPLATES,
-      lockfileFor: npmLockfile,
+      lockfileFor: (deps) => npmLockfile(deps),
       backfill,
+      async saved(names) {
+        let n = 0;
+        for (let i = 0; i < names.length; i += SLICE) n += (await store.history(names.slice(i, i + SLICE))).size;
+        return n;
+      },
       refresh: () => store.refreshTrend(),
       log: (line) => process.stdout.write(`${line}\n`),
     });

@@ -22,6 +22,7 @@ type PublishRecord = {
 };
 
 const BATCH = 1000;
+const REFRESH_TIMEOUT_MS = 15 * 60_000;
 
 const noop = () => {};
 const TLS_ERROR = 'DATABASE_URL has unsupported TLS parameters';
@@ -160,8 +161,11 @@ export function createPgStore(
     },
 
     // A CALL cannot run inside a transaction, so this goes through the pool, not a BEGIN block.
+    // A full-range refresh over seeded history outlasts the pool's 10 s limit, so it gets its own.
     async refreshTrend() {
-      await pool.query("CALL refresh_continuous_aggregate('trusted_weekly', NULL, NULL)");
+      // pg reads query_timeout per query at runtime, but @types/pg omits it from QueryConfig.
+      const call = { text: "CALL refresh_continuous_aggregate('trusted_weekly', NULL, NULL)", query_timeout: REFRESH_TIMEOUT_MS };
+      await pool.query(call as pg.QueryConfig);
     },
 
     close: () => pool.end(),
