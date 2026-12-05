@@ -1,0 +1,128 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { publishRows, historySignals } from '../src/core/history.ts';
+import type { PublishRow } from '../src/core/types.ts';
+
+const packument: unknown = JSON.parse(
+  readFileSync(new URL('./fixtures/packument-small.json', import.meta.url), 'utf8'),
+);
+
+function row(version: string, publishedAt: string, publisher: string | null, trusted: boolean, name = 'p'): PublishRow {
+  return { name, version, publishedAt, publisher, trusted, provenance: false, installScript: false };
+}
+
+test('publishRows maps the fixture, skips versions without time, and never leaks emails', () => {
+  const rows = publishRows(packument);
+  assert.deepEqual(
+    rows.map((r) => [r.version, r.publisher, r.trusted, r.provenance, r.installScript]),
+    [
+      ['1.0.0', 'alice-fake', true, true, false],
+      ['1.1.0', 'alice-fake', true, true, true],
+      ['1.2.0', 'mallory-fake', false, false, false],
+      ['1.3.0', 'alice-fake', false, false, false],
+    ],
+  );
+  assert.ok(rows.every((r) => r.name === 'demo-widget'));
+  const out = JSON.stringify(rows);
+  assert.doesNotMatch(out, /email/i);
+  assert.doesNotMatch(out, /example\.test/);
+});
+
+test('publishRows normalises dates and skips unparseable ones', () => {
+  const rows = publishRows({
+    name: 'p',
+    time: { '1.0.0': '2024-01-01T02:00:00+02:00', '1.1.0': 'not a date', created: '2020-01-01T00:00:00Z' },
+    versions: { '1.0.0': { _npmUser: { name: 'a' } }, '1.1.0': { _npmUser: { name: 'a' } } },
+  });
+  assert.deepEqual(rows.map((r) => [r.version, r.publishedAt]), [['1.0.0', '2024-01-01T00:00:00.000Z']]);
+});
+
+test('publishRows never throws on odd input', () => {
+  const odd: unknown[] = [
+    null, undefined, 42, 'x', [], {}, { name: 'p' }, { name: 'p', versions: [] }, { name: 'p', versions: null, time: {} },
+    { name: 'p', versions: { '1.0.0': null }, time: { '1.0.0': '2024-01-01T00:00:00Z' } },
+    { name: 'p', versions: { '1.0.0': [] }, time: { '1.0.0': '2024-01-01T00:00:00Z' } },
+    { name: 'p', versions: { '1.0.0': {} }, time: [] },
+    { name: 'p', versions: { '1.0.0': {} }, time: { '1.0.0': 5 } },
+    { name: 7, versions: { '1.0.0': {} }, time: { '1.0.0': '2024-01-01T00:00:00Z' } },
+  ];
+  for (const input of odd) assert.deepEqual(publishRows(input), [], JSON.stringify(input));
+});
+
+test('publishRows tolerates malformed fields on a good version', () => {
+  const rows = publishRows({
+    name: 'p',
+    time: { '1.0.0': '2024-01-01T00:00:00Z' },
+    versions: { '1.0.0': { _npmUser: 'bob', dist: 'x', scripts: [] } },
+  });
+  assert.deepEqual(rows, [
+    { name: 'p', version: '1.0.0', publishedAt: '2024-01-01T00:00:00.000Z', publisher: null, trusted: false, provenance: false, installScript: false },
+  ]);
+});
+
+test('publishRows detects each install script kind', () => {
+  for (const key of ['preinstall', 'install', 'postinstall']) {
+    const rows = publishRows({
+      name: 'p',
+      time: { '1.0.0': '2024-01-01T00:00:00Z' },
+      versions: { '1.0.0': { _npmUser: { name: 'a' }, scripts: { [key]: 'x' } } },
+    });
+    assert.equal(rows[0]?.installScript, true, key);
+  }
+});
+
+test('historySignals flags a token publish after trusted ones as a trust downgrade', () => {
+  const rows = publishRows(packument);
+  assert.deepEqual(historySignals({ name: 'demo-widget', version: '1.3.0' }, rows), [
+    { kind: 'trust-downgrade', name: 'demo-widget', version: '1.3.0', publisher: 'alice-fake' },
+  ]);
+});
+
+test('historySignals flags a new publisher account as first-time-publisher', () => {
+  const rows = publishRows(packument);
+  const signals = historySignals({ name: 'demo-widget', version: '1.2.0' }, rows);
+  assert.ok(signals.some((s) => s.kind === 'first-time-publisher' && s.publisher === 'mallory-fake'));
+  assert.ok(signals.some((s) => s.kind === 'trust-downgrade'));
+});
+
+test('historySignals is empty for the earliest version and for unknown versions', () => {
+  const rows = publishRows(packument);
+  assert.deepEqual(historySignals({ name: 'demo-widget', version: '1.0.0' }, rows), []);
+  assert.deepEqual(historySignals({ name: 'demo-widget', version: '9.9.9' }, rows), []);
+  assert.deepEqual(historySignals({ name: 'other', version: '1.2.0' }, rows), []);
+  assert.deepEqual(historySignals({ name: 'demo-widget', version: '1.2.0' }, []), []);
+});
+
+test('historySignals gives no downgrade for a trusted version', () => {
+  const rows = [row('1.0.0', '2024-01-01T00:00:00.000Z', 'a', true), row('1.1.0', '2024-02-01T00:00:00.000Z', 'a', true)];
+  assert.deepEqual(historySignals({ name: 'p', version: '1.1.0' }, rows), []);
+});
+
+test('historySignals gives no downgrade when nothing earlier was trusted', () => {
+  const rows = [row('1.0.0', '2024-01-01T00:00:00.000Z', 'a', false), row('1.1.0', '2024-02-01T00:00:00.000Z', 'a', false)];
+  assert.deepEqual(historySignals({ name: 'p', version: '1.1.0' }, rows), []);
+});
+
+test('historySignals does not flag a publisher who published earlier, or a null publisher', () => {
+  const rows = [
+    row('1.0.0', '2024-01-01T00:00:00.000Z', 'a', false),
+    row('1.1.0', '2024-02-01T00:00:00.000Z', 'a', false),
+    row('1.2.0', '2024-03-01T00:00:00.000Z', null, false),
+  ];
+  assert.deepEqual(historySignals({ name: 'p', version: '1.1.0' }, rows), []);
+  assert.deepEqual(historySignals({ name: 'p', version: '1.2.0' }, rows), []);
+});
+
+test('historySignals orders by publishedAt, not semver (backport 1.0.1 after 2.0.0)', () => {
+  const rows = [
+    row('2.0.0', '2024-02-01T00:00:00.000Z', 'a', true),
+    row('1.0.0', '2024-01-01T00:00:00.000Z', 'a', true),
+    row('1.0.1', '2024-03-01T00:00:00.000Z', 'b', false),
+  ];
+  const signals = historySignals({ name: 'p', version: '1.0.1' }, rows);
+  assert.deepEqual(signals.map((s) => s.kind).sort(), ['first-time-publisher', 'trust-downgrade']);
+  // 2.0.0 sorts after 1.0.1 by semver but was published earlier than it, and 1.0.0 is earliest.
+  assert.deepEqual(historySignals({ name: 'p', version: '1.0.0' }, rows), []);
+  assert.deepEqual(historySignals({ name: 'p', version: '2.0.0' }, rows), []);
+});
