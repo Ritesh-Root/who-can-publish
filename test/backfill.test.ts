@@ -168,3 +168,38 @@ test('idle resolves immediately when nothing is queued, and never logs package n
   }
   assert.doesNotMatch(JSON.stringify(logged), /secret-pkg/);
 });
+
+test('finished names are remembered: re-enqueue after idle makes no fetch (saved and 404)', async () => {
+  const { store } = fakeStore();
+  const urls: string[] = [];
+  const fetchFn = (async (url: string) => {
+    urls.push(url);
+    return url.endsWith('/gone') ? new Response('', { status: 404 }) : ok(fixtureText);
+  }) as typeof fetch;
+  const bf = createBackfill({ store, fetch: fetchFn, userAgent: 'ua' });
+  bf.enqueue(['a', 'gone']);
+  await bf.idle();
+  assert.equal(urls.length, 2);
+  bf.enqueue(['a', 'gone']);
+  await bf.idle();
+  assert.equal(urls.length, 2);
+});
+
+test('rememberLimit evicts the oldest finished name first', async () => {
+  const { store } = fakeStore();
+  const urls: string[] = [];
+  const fetchFn = (async (url: string) => (urls.push(url), ok(fixtureText))) as typeof fetch;
+  const bf = createBackfill({ store, fetch: fetchFn, userAgent: 'ua', rememberLimit: 2 });
+  for (const n of ['a', 'b', 'c']) {
+    bf.enqueue([n]);
+    await bf.idle();
+  }
+  assert.equal(urls.length, 3);
+  bf.enqueue(['b', 'c']);
+  await bf.idle();
+  assert.equal(urls.length, 3);
+  bf.enqueue(['a']);
+  await bf.idle();
+  assert.equal(urls.length, 4);
+  assert.ok(urls[3]!.endsWith('/a'));
+});

@@ -35,13 +35,17 @@ export function createBackfill(opts: {
   userAgent: string;
   concurrency?: number;
   maxBytes?: number;
+  rememberLimit?: number;
 }): { enqueue(names: string[]): void; inFlight(): number; idle(): Promise<void> } {
   const { store, userAgent } = opts;
   const doFetch = opts.fetch ?? fetch;
   const concurrency = opts.concurrency ?? 2;
   const maxBytes = opts.maxBytes ?? 50 * 1024 * 1024;
 
-  const seen = new Set<string>(); // queued or running; cleared when a name finishes
+  const rememberLimit = opts.rememberLimit ?? 100_000;
+
+  const pending = new Set<string>(); // queued or running
+  const finished = new Set<string>(); // saved or marked unavailable; Set keeps insertion order, oldest evicted first
   const queue: string[] = [];
   let running = 0;
   let waiters: (() => void)[] = [];
@@ -76,7 +80,9 @@ export function createBackfill(opts: {
       running++;
       void work(name).finally(() => {
         running--;
-        seen.delete(name);
+        pending.delete(name);
+        finished.add(name);
+        if (finished.size > rememberLimit) finished.delete(finished.values().next().value!);
         pump();
       });
     }
@@ -90,8 +96,8 @@ export function createBackfill(opts: {
   return {
     enqueue(names) {
       for (const name of names) {
-        if (!isValidName(name) || seen.has(name)) continue;
-        seen.add(name);
+        if (!isValidName(name) || pending.has(name) || finished.has(name)) continue;
+        pending.add(name);
         queue.push(name);
       }
       pump();
