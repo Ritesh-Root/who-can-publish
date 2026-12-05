@@ -1,0 +1,39 @@
+-- who-can-publish history layer. Needs TimescaleDB 2.10+ (Tiger Cloud). Safe to re-run.
+
+CREATE TABLE IF NOT EXISTS packages (
+  name        text PRIMARY KEY,
+  history_at  timestamptz,
+  unavailable boolean NOT NULL DEFAULT false
+);
+
+-- Publisher account names only. Never store maintainer emails or raw packuments.
+CREATE TABLE IF NOT EXISTS publishes (
+  name           text        NOT NULL,
+  version        text        NOT NULL,
+  published_at   timestamptz NOT NULL,
+  publisher      text,
+  trusted        boolean     NOT NULL,
+  provenance     boolean     NOT NULL,
+  install_script boolean     NOT NULL,
+  PRIMARY KEY (name, version, published_at)
+);
+
+SELECT create_hypertable('publishes', by_range('published_at'), if_not_exists => true);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS trusted_weekly
+WITH (timescaledb.continuous) AS
+SELECT
+  time_bucket('7 days', published_at) AS week,
+  count(*) AS total,
+  count(*) FILTER (WHERE trusted) AS trusted
+FROM publishes
+GROUP BY week
+WITH NO DATA;
+
+SELECT add_continuous_aggregate_policy(
+  'trusted_weekly',
+  start_offset => INTERVAL '3 years',
+  end_offset => INTERVAL '1 hour',
+  schedule_interval => INTERVAL '1 hour',
+  if_not_exists => true
+);
