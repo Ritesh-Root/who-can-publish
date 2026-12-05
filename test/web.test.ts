@@ -1,0 +1,133 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  MAX_FILE_BYTES,
+  MAX_POSTS,
+  POLL_INTERVAL_MS,
+  barFraction,
+  concentrationLine,
+  errorForStatus,
+  historyView,
+  overlayLocalCounts,
+  percent,
+  plural,
+  recentWeeks,
+  toRequestBody,
+  trendPath,
+} from '../web/helpers.ts';
+import type { Report } from '../src/core/report.ts';
+import type { ParsedLockfile } from '../src/core/types.ts';
+
+const parsed: ParsedLockfile = {
+  packages: [
+    { name: 'react', version: '19.3.1', hasInstallScript: false },
+    { name: '@scope/x', version: '1.0.0', hasInstallScript: true },
+  ],
+  skipped: { nonRegistry: 2, bundled: 1, invalid: 3 },
+  mismatched: 4,
+};
+
+test('toRequestBody sends only name, version and hasInstallScript', () => {
+  // extra fields a parser might add must never reach the wire
+  const noisy = { ...parsed, packages: parsed.packages.map((p) => ({ ...p, resolved: 'https://x', integrity: 'sha512-x' })) };
+  const body = toRequestBody(noisy);
+  assert.deepEqual(Object.keys(body), ['packages']);
+  for (const p of body.packages) assert.deepEqual(Object.keys(p).sort(), ['hasInstallScript', 'name', 'version']);
+  assert.deepEqual(body.packages[1], { name: '@scope/x', version: '1.0.0', hasInstallScript: true });
+});
+
+test('trendPath is empty for no points and starts with M for three', () => {
+  assert.equal(trendPath([], 100, 50), '');
+  const d = trendPath(
+    [
+      { week: '2026-01-05T00:00:00.000Z', total: 10, trusted: 1 },
+      { week: '2026-01-12T00:00:00.000Z', total: 10, trusted: 2 },
+      { week: '2026-01-19T00:00:00.000Z', total: 0, trusted: 0 },
+    ],
+    100,
+    50,
+  );
+  assert.match(d, /^M/);
+  // max share sits at the top edge, a zero-total week at the bottom, x spans the width
+  assert.equal(d, 'M0,25 L50,0 L100,50');
+});
+
+test('trendPath with one point stays inside the box', () => {
+  assert.equal(trendPath([{ week: 'w', total: 4, trusted: 0 }], 100, 50), 'M0,50');
+});
+
+test('recentWeeks keeps the last n points', () => {
+  const pts = [1, 2, 3, 4].map((i) => ({ week: `w${i}`, total: i, trusted: 0 }));
+  assert.deepEqual(recentWeeks(pts, 2).map((p) => p.week), ['w3', 'w4']);
+  assert.equal(recentWeeks(pts, 10).length, 4);
+});
+
+test('percent rounds, guards zero totals and marks tiny shares', () => {
+  assert.equal(percent(0, 0), '0%');
+  assert.equal(percent(1, 3), '33%');
+  assert.equal(percent(1, 1000), '<1%');
+  assert.equal(percent(0, 10), '0%');
+  assert.equal(percent(999, 1000), '>99%');
+  assert.equal(percent(10, 10), '100%');
+});
+
+test('barFraction scales to the max and clamps', () => {
+  assert.equal(barFraction(5, 10), 0.5);
+  assert.equal(barFraction(0, 0), 0);
+  assert.equal(barFraction(20, 10), 1);
+});
+
+test('plural picks the singular only for 1', () => {
+  assert.equal(plural(1, 'account'), '1 account');
+  assert.equal(plural(0, 'account'), '0 accounts');
+  assert.equal(plural(1200, 'package'), '1,200 packages');
+});
+
+test('overlayLocalCounts copies lockfile-only counts onto the server report', () => {
+  const report = { totals: { packages: 2, nonRegistry: 0, bundled: 0, invalid: 0, mismatched: 0 } } as unknown as Report;
+  const out = overlayLocalCounts(report, parsed);
+  assert.deepEqual(out.totals, { packages: 2, nonRegistry: 2, bundled: 1, invalid: 3, mismatched: 4 });
+  assert.equal(report.totals.nonRegistry, 0, 'input is not mutated');
+});
+
+test('concentrationLine gives counts only', () => {
+  assert.equal(concentrationLine({ maxPackagesPerAccount: 29, accountsWith10Plus: 1 }), '1 account can publish 29 of your packages.');
+  assert.equal(
+    concentrationLine({ maxPackagesPerAccount: 29, accountsWith10Plus: 3 }),
+    '3 accounts can each publish 10 or more of your packages; the most any one account can publish is 29.',
+  );
+  assert.equal(concentrationLine({ maxPackagesPerAccount: 4, accountsWith10Plus: 0 }), 'No account can publish more than 4 of your packages.');
+  assert.equal(concentrationLine({ maxPackagesPerAccount: 0, accountsWith10Plus: 0 }), '');
+});
+
+test('historyView covers ready, partial, pending, exhausted and unavailable', () => {
+  const sig = { kind: 'trust-downgrade' as const, name: 'a', version: '1.0.0', publisher: 'bob' };
+  assert.deepEqual(historyView({ status: 'ready', signals: [] }, false), {
+    tone: 'ready',
+    message: 'No trust downgrades or first-time publishers in your locked versions.',
+  });
+  assert.deepEqual(historyView({ status: 'ready', signals: [sig] }, false), { tone: 'ready', message: '1 history signal in your locked versions.' });
+  const partial = historyView({ status: 'ready', signals: [], unavailablePackages: 2 }, false);
+  assert.equal(partial.tone, 'ready');
+  assert.equal(partial.message, 'History is unavailable for 2 packages. None of the others show a trust downgrade or first-time publisher.');
+  assert.doesNotMatch(partial.message, /^No /);
+  assert.deepEqual(historyView({ status: 'pending', pendingPackages: 7 }, false), {
+    tone: 'pending',
+    message: 'History: backfilling 7 packages, checking again in 15 s',
+  });
+  assert.deepEqual(historyView({ status: 'pending', pendingPackages: 7 }, true), { tone: 'pending', message: 'History still backfilling. Reload later.' });
+  assert.deepEqual(historyView({ status: 'unavailable' }, false), { tone: 'unavailable', message: 'History signals unavailable right now.' });
+});
+
+test('errorForStatus maps server answers to plain messages', () => {
+  assert.equal(errorForStatus(429), 'Too many requests from your network. Try again in a minute.');
+  assert.equal(errorForStatus(503), 'The server is busy. Try again in a few seconds.');
+  assert.match(errorForStatus(413), /CLI/);
+  assert.match(errorForStatus(500), /HTTP 500/);
+});
+
+test('polling stays under the rate limit and inside two minutes', () => {
+  assert.ok(MAX_POSTS <= 9);
+  assert.ok((MAX_POSTS - 1) * POLL_INTERVAL_MS <= 120_000);
+  assert.equal(MAX_FILE_BYTES, 10 * 1024 * 1024);
+});

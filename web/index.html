@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>who-can-publish: count the npm accounts that can publish into your app</title>
+  <meta name="description" content="Drop a package-lock.json and see how many npm accounts can publish code into your app. The lockfile stays in your browser.">
+  <meta name="color-scheme" content="dark">
+  <link rel="preload" href="/fonts/big-shoulders.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/web/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-text">
+      <h1 class="product">who-can-publish</h1>
+      <p class="tagline">Count the npm accounts that can publish code into your app, from your lockfile.</p>
+    </div>
+    <div class="cli">
+      <span class="cli-label" id="cli-label">Or run it locally</span>
+      <span class="chip">
+        <code id="cli-command">npx who-can-publish</code>
+        <button type="button" class="copy" id="copy-cli" aria-describedby="cli-label">Copy</button>
+        <span class="copy-tip" id="copy-tip" role="status"></span>
+      </span>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="sec" id="sec-input" aria-labelledby="h-input">
+      <h2 class="sec-head" id="h-input"><span class="sec-num" aria-hidden="true"></span>Lockfile</h2>
+      <div class="gate">
+        <div class="gate-browser">
+          <span class="gate-tag" aria-hidden="true">Your browser</span>
+          <label class="drop" id="drop" for="file">
+            <input class="file-input" type="file" id="file" accept=".json,application/json" aria-describedby="privacy">
+            <span class="drop-main">Drop <code>package-lock.json</code>, or choose a file</span>
+            <span class="drop-sub">npm lockfile v2 or v3, up to 10 MB</span>
+          </label>
+        </div>
+        <div class="gate-flow" aria-hidden="true">
+          <div class="flow flow-pass"><span class="flow-label">name@version only</span><span class="flow-line"></span></div>
+          <div class="flow flow-stop"><span class="flow-label">lockfile</span><span class="flow-line"></span><span class="flow-x">×</span></div>
+        </div>
+        <div class="gate-server" aria-hidden="true"><span>Server</span></div>
+        <img class="keyring" src="/img/keyring.webp" width="720" height="704" alt="" decoding="async" loading="lazy">
+      </div>
+      <p class="privacy" id="privacy">Your lockfile never leaves this page. Only public package names and versions are sent.</p>
+      <p class="status" id="status" role="status" aria-live="polite"></p>
+      <p class="error" id="error" role="alert"></p>
+    </section>
+
+    <section class="sec" id="sec-accounts" aria-labelledby="h-accounts" hidden>
+      <h2 class="sec-head" id="h-accounts"><span class="sec-num" aria-hidden="true"></span>Accounts with publish rights</h2>
+      <p class="headline"><span class="numeral" id="n-accounts">0</span> <span class="headline-text" id="headline-text">npm accounts can publish code into this app</span></p>
+      <div class="barcode" id="barcode" aria-hidden="true"></div>
+      <p class="sub" id="bots"></p>
+      <p class="sub" id="concentration"></p>
+    </section>
+
+    <section class="sec" id="sec-stats" aria-labelledby="h-stats" hidden>
+      <h2 class="sec-head" id="h-stats"><span class="sec-num" aria-hidden="true"></span>How your packages are published</h2>
+      <dl class="stats" id="stats"></dl>
+    </section>
+
+    <section class="sec" id="sec-exposed" aria-labelledby="h-exposed" hidden>
+      <h2 class="sec-head" id="h-exposed"><span class="sec-num" aria-hidden="true"></span>Most exposed</h2>
+      <p class="sec-intro">Packages not published via trusted publishing, ordered by how many accounts can publish them.</p>
+      <table class="manifest" id="manifest">
+        <caption class="visually-hidden">Most exposed packages</caption>
+        <thead>
+          <tr><th scope="col">Package</th><th scope="col">Accounts</th><th scope="col">Publisher</th><th scope="col">Published with</th></tr>
+        </thead>
+        <tbody id="manifest-body"></tbody>
+      </table>
+      <p class="empty" id="manifest-empty" hidden>Every package was published via trusted publishing.</p>
+    </section>
+
+    <section class="sec" id="sec-history" aria-labelledby="h-history" hidden>
+      <h2 class="sec-head" id="h-history"><span class="sec-num" aria-hidden="true"></span>Publish history</h2>
+      <div class="history" id="history" data-tone="ready">
+        <div class="scan" aria-hidden="true"></div>
+        <p class="history-msg" id="history-msg"></p>
+        <ul class="signals" id="signals"></ul>
+      </div>
+    </section>
+
+    <section class="sec" id="sec-scripts" aria-labelledby="h-scripts" hidden>
+      <h2 class="sec-head" id="h-scripts"><span class="sec-num" aria-hidden="true"></span>Install scripts</h2>
+      <p class="sec-intro" id="scripts-intro"></p>
+      <ul class="scripts" id="scripts"></ul>
+    </section>
+
+    <section class="sec" id="sec-fixes" aria-labelledby="h-fixes" hidden>
+      <h2 class="sec-head" id="h-fixes"><span class="sec-num" aria-hidden="true"></span>What you can change</h2>
+      <ol class="fixes" id="fixes"></ol>
+    </section>
+
+    <section class="sec" id="sec-trend" aria-labelledby="h-trend">
+      <h2 class="sec-head" id="h-trend"><span class="sec-num" aria-hidden="true"></span>Ecosystem trend</h2>
+      <figure class="trend">
+        <div class="trend-plot" id="trend-plot"></div>
+        <figcaption class="trend-caption" id="trend-caption">Weekly share of new versions published via trusted publishing, across packages this service has looked up.</figcaption>
+      </figure>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>Counts are npm accounts with publish rights, not people: one person can hold several accounts, and bots are counted separately.</p>
+    <p>"Published via trusted publishing" means a version came from a verified CI workflow. It is not a verdict on the code itself.</p>
+    <p>Package names the registry does not know are dropped and not logged.</p>
+  </footer>
+</body>
+</html>
