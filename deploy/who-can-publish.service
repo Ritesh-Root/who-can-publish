@@ -1,0 +1,48 @@
+# Install as /etc/systemd/system/who-can-publish.service (see DEPLOY.md).
+[Unit]
+Description=who-can-publish report API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=wcp
+Group=wcp
+WorkingDirectory=/opt/who-can-publish
+# Settings (DATABASE_URL, ALLOWED_HOSTS, PORT, BACKFILL_CONCURRENCY): root-owned, mode 600.
+EnvironmentFile=/etc/who-can-publish.env
+# 384 MB V8 heap fits the 1 GB plan next to nginx and the OS. Lower it on a smaller VM.
+ExecStart=/usr/local/bin/node --max-old-space-size=384 dist/src/server/main.js
+Restart=on-failure
+RestartSec=5
+
+# Hardening. MemoryDenyWriteExecute is left off on purpose: V8's JIT needs writable+executable memory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=0077
+SystemCallArchitectures=native
+RestrictSUIDSGID=yes
+ProtectProc=invisible
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RemoveIPC=yes
+# Do not add ProcSubset=pid: libuv reads /proc files outside the pid directories.
+# Calls outside the allow-list fail with EPERM instead of killing node, so libuv can fall back.
+# If node misbehaves with EPERM errors that match no file or network cause, remove both SystemCallFilter lines.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=700M
+
+[Install]
+WantedBy=multi-user.target
