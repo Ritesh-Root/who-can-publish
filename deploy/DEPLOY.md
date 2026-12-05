@@ -4,7 +4,7 @@ The app runs as a systemd service on 127.0.0.1:8787. nginx terminates TLS and pr
 
 Placeholders: `__VM_IP__` (the VM's IPv4), `__HOST__` (`<ip-with-dashes>.sslip.io`; the IP 203.0.113.7 becomes `203-0-113-7.sslip.io`), `__OWNER_IP__` (your own public IP), `__OWNER_EMAIL__` (the Let's Encrypt contact). Every SSH session and every local shell starts fresh, so each code block that uses them begins with its own `export` line. Fill in the real values in that line.
 
-Commands marked "dev" run on your machine from the repo root. Commands marked "root" run in a root SSH session on the server. The deploy user can run one command through sudo (`wcp-deploy`) and nothing else without its password, which only you set and type.
+Commands marked "dev" run on your machine from the repo root. Commands marked "root" run in a root SSH session on the server. The deploy user is in the `sudo` group, so its sudo needs a password that only you set and type; the one exception is `/usr/local/sbin/wcp-deploy`, which runs without a password and nothing else. After step 7 closes root login, every command that needs root runs as the deploy user with `sudo`.
 
 ## 1. Create the VM and the Vultr firewall
 
@@ -43,7 +43,7 @@ ufw status verbose
 
 Check that `ufw status` lists 22/tcp only for the owner address.
 
-Create the deploy user, its staging directory and the single sudo rule:
+Create the deploy user, its staging directory, the lockfile check and the sudo rules:
 
 ```
 adduser --disabled-password --gecos "" deploy
@@ -51,13 +51,16 @@ install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
 install -m 600 -o deploy -g deploy /root/.ssh/authorized_keys /home/deploy/.ssh/authorized_keys
 install -d -m 755 -o deploy -g deploy /home/deploy/stage
 install -m 755 -o root -g root /root/deploy/wcp-deploy.sh /usr/local/sbin/wcp-deploy
+install -d -m 755 -o root -g root /usr/local/lib/wcp
+install -m 644 -o root -g root /root/deploy/check-lockfile.mjs /usr/local/lib/wcp/check-lockfile.mjs
+usermod -aG sudo deploy
 echo 'deploy ALL=(root) NOPASSWD: /usr/local/sbin/wcp-deploy' > /etc/sudoers.d/wcp-deploy
 chmod 440 /etc/sudoers.d/wcp-deploy
 visudo -cf /etc/sudoers.d/wcp-deploy
 passwd deploy
 ```
 
-`passwd deploy` asks for a sudo password. Choose one and keep it to yourself; later steps that change server config (nginx, the unit file) ask for it. Nobody else needs it.
+`usermod -aG sudo deploy` gives the deploy user sudo with a password, and `passwd deploy` sets it. You, the owner, type it at that prompt; choose one and keep it to yourself. No agent or script types it. Later steps that need root (config changes, logs, the Node patch) ask for it. Only `wcp-deploy` is passwordless, because the sudoers drop-in above comes after the `sudo` group rule and wins for that one command.
 
 Harden SSH. The `00-` prefix makes this file win over cloud-init's drop-in. Root stays allowed until step 7.
 
@@ -99,7 +102,7 @@ EOF
 
 The `sha256sum` line must print `node-v24.23.0-linux-x64.tar.xz: OK` (or the arm64 name) and the last line must print `v24.23.0`. If `gpg --recv-keys` cannot fetch a key, import the project's keyring instead: download `https://github.com/nodejs/release-keys/raw/refs/heads/main/gpg-only-active-keys/pubring.kbx` and use it as `GNUPGHOME/pubring.kbx`. Do not skip the signature check.
 
-Patching: check https://nodejs.org/en/blog/vulnerability monthly for Node 24.x security releases. When one lands, change `V` in this block to the new version, run it again, then run `systemctl restart who-can-publish`. Update `v24.23.0` in this file too.
+Patching: check https://nodejs.org/en/blog/vulnerability monthly for Node 24.x security releases. When one lands, change `V` in this block to the new version, run it again, then run `sudo systemctl restart who-can-publish`. Run the block as the deploy user with `sudo bash <<'EOF'` in place of `bash <<'EOF'` (sudo asks for the deploy password). Update `v24.23.0` in this file too.
 
 ## 4. Tiger Cloud: allow list and schema
 
@@ -140,13 +143,17 @@ BACKFILL_CONCURRENCY=1
 
 ## 6. First deploy
 
-Dev. Build, copy into the staging directory as the deploy user (no sudo), then run the one allowed command. `wcp-deploy` copies `dist`, `web` and `db` into `/opt/who-can-publish` as root with fixed ownership (root:root) and modes (directories 755, files 644), refuses symlinks, copies `package.json` and `package-lock.json`, runs `npm ci --ignore-scripts` (the server needs `pg`, a devDependency, so dev dependencies are installed), and restarts the service.
+Dev. Build, copy into the staging directory as the deploy user (no sudo), then over ssh as the deploy user: check the lockfile, install dependencies in the staging directory, and run the one passwordless command.
+
+- `check-lockfile.mjs` fails unless every locked package comes from `https://registry.npmjs.org/` with an integrity hash and none is a link.
+- `npm ci --ignore-scripts` runs as the deploy user in `~/stage`. The server needs `pg`, a devDependency, so dev dependencies are installed.
+- `wcp-deploy` never runs npm or node, and root never opens a path under the staging directory. The deploy user packs `dist`, `web`, `db`, `node_modules` and the two package files into a tar stream; root unpacks it into a fresh private directory, rejects links and special files, checks that the required files exist, and copies the result into `/opt/who-can-publish` as root:root (directories 755, files 644). Then it restarts the service.
 
 ```
 export VM_IP=__VM_IP__
 npm run build
 rsync -rtz --delete dist web db package.json package-lock.json "deploy@$VM_IP:stage/"
-ssh "deploy@$VM_IP" sudo /usr/local/sbin/wcp-deploy
+ssh "deploy@$VM_IP" 'cd stage && node /usr/local/lib/wcp/check-lockfile.mjs package-lock.json && npm ci --ignore-scripts --no-audit --no-fund && sudo /usr/local/sbin/wcp-deploy'
 ```
 
 Root. Check the service and its sandbox score:
@@ -243,16 +250,16 @@ Each must say "Connection refused" or time out. All four must be blocked from th
 
 ## 9. Update
 
-Dev. Code updates:
+Dev. Code updates repeat the step 6 sequence:
 
 ```
 export VM_IP=__VM_IP__
 npm run build
 rsync -rtz --delete dist web db package.json package-lock.json "deploy@$VM_IP:stage/"
-ssh "deploy@$VM_IP" sudo /usr/local/sbin/wcp-deploy
+ssh "deploy@$VM_IP" 'cd stage && node /usr/local/lib/wcp/check-lockfile.mjs package-lock.json && npm ci --ignore-scripts --no-audit --no-fund && sudo /usr/local/sbin/wcp-deploy'
 ```
 
-Config changes need the deploy password, because they are not covered by the single sudo rule. Copy the files from the dev machine, then install them in an interactive session:
+Config changes need the deploy password, because only `wcp-deploy` is passwordless. Copy the files from the dev machine, then install them in an interactive session:
 
 ```
 export VM_IP=__VM_IP__
