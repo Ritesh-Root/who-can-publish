@@ -17,8 +17,8 @@ import type { Store, TrendPoint } from './store.ts';
 export type Deps = {
   store: Store;
   backfill: ReturnType<typeof createBackfill>;
-  // `has` is the cached facts client's cache probe; without it every package counts as uncached.
-  facts: Facts & { has?: (name: string, version: string) => boolean };
+  // `peek` is the cached facts client's cache probe; without it every package counts as uncached.
+  facts: Facts & { peek?: (name: string, version: string) => VersionFacts | 'not-found' | undefined };
   allowedHosts: string[];
   staticRoot: string;
   now?: () => number;
@@ -333,24 +333,32 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     const locked = parsePackages(body.toString('utf8'));
     if (locked === null) return fail(res, 400, 'invalid request body');
 
-    const mine = perClient.get(client) ?? 0;
+    // In-flight slots and the lookup budget share one key (IPv6 /56); the rate limit stays on /64.
+    const budgetKey = ipKey(clientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined), 56);
+    const mine = perClient.get(budgetKey) ?? 0;
     if (mine >= MAX_REPORTS_PER_CLIENT) return fail(res, 429, 'too many requests in progress');
     if (inFlight >= MAX_REPORTS_IN_FLIGHT) return fail(res, 503, 'server busy, try again shortly', { 'retry-after': '5' });
     inFlight++;
-    perClient.set(client, mine + 1);
+    perClient.set(budgetKey, mine + 1);
     // Aborted when the client goes away or the deadline passes; lookups not yet started are then skipped.
     const abort = new AbortController();
     const { signal } = abort;
-    const budgetKey = ipKey(clientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined), 56);
     const onClose = () => {
       if (!res.writableFinished) abort.abort();
     };
     res.once('close', onClose);
     const deadline = setTimeout(() => abort.abort(), deadlineMs);
     try {
-      const uncached = locked.filter((p) => !(facts.has?.(p.name, p.version) ?? false)).length;
-      // The lookup budget is keyed on the wider IPv6 prefix so a /56 cannot multiply it.
-      if (!charge(budgetKey, uncached)) return fail(res, 429, 'too many new packages, try again later');
+      // Read the cache once per package. A peeked result is used as is; only the rest is charged and looked up,
+      // so an entry that expires or is evicted afterwards cannot cause an uncharged registry call.
+      const versions = new Map<string, Lookup>();
+      const todo: LockedPackage[] = [];
+      for (const p of locked) {
+        const hit = facts.peek?.(p.name, p.version);
+        if (hit !== undefined) versions.set(`${p.name}@${p.version}`, hit);
+        else todo.push(p);
+      }
+      if (!charge(budgetKey, todo.length)) return fail(res, 429, 'too many new packages, try again later');
 
       const stopped = new Promise<void>((resolve) => {
         if (signal.aborted) resolve();
@@ -366,8 +374,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
         await Promise.race([work, stopped]);
       };
 
-      const versions = new Map<string, Lookup>();
-      await lookup(locked, async (p) => void versions.set(`${p.name}@${p.version}`, await facts.version(p.name, p.version)));
+      await lookup(todo, async (p) => void versions.set(`${p.name}@${p.version}`, await facts.version(p.name, p.version)));
 
       // Collaborators only for names with at least one version the registry knows.
       const names = [...new Set(locked.filter((p) => typeof versions.get(`${p.name}@${p.version}`) === 'object').map((p) => p.name))];
@@ -385,9 +392,9 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
       clearTimeout(deadline);
       res.off('close', onClose);
       inFlight--;
-      const left = (perClient.get(client) ?? 1) - 1;
-      if (left > 0) perClient.set(client, left);
-      else perClient.delete(client);
+      const left = (perClient.get(budgetKey) ?? 1) - 1;
+      if (left > 0) perClient.set(budgetKey, left);
+      else perClient.delete(budgetKey);
     }
   }
 
