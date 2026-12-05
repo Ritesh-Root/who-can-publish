@@ -67,26 +67,47 @@ export function concentrationLine(c: Report['concentration']): string {
 }
 
 export type HistoryTone = 'ready' | 'pending' | 'unavailable';
+/** polling: more checks will follow; exhausted: gave up after 2 minutes; stopped: a check failed, no more will run. */
+export type PollState = 'polling' | 'exhausted' | 'stopped';
 
-/** One summary line for the history panel; `exhausted` means polling gave up while still pending. */
-export function historyView(h: HistoryState, exhausted: boolean): { tone: HistoryTone; message: string } {
+/** One summary line for the history panel, and whether the pending scan bar should run. */
+export function historyView(h: HistoryState, poll: PollState): { tone: HistoryTone; message: string; scanning: boolean } {
   if (h.status === 'pending') {
-    return {
-      tone: 'pending',
-      message: exhausted
-        ? 'History still backfilling. Reload later.'
-        : `History: backfilling ${plural(h.pendingPackages, 'package')}, checking again in ${POLL_INTERVAL_MS / 1000} s`,
-    };
+    const message =
+      poll === 'polling'
+        ? `History: backfilling ${plural(h.pendingPackages, 'package')}, checking again in ${POLL_INTERVAL_MS / 1000} s`
+        : poll === 'exhausted'
+          ? 'History still backfilling. Reload later.'
+          : 'History check stopped. Reload later.';
+    return { tone: 'pending', message, scanning: poll === 'polling' };
   }
-  if (h.status === 'unavailable') return { tone: 'unavailable', message: 'History signals unavailable right now.' };
+  if (h.status === 'unavailable') return { tone: 'unavailable', message: 'History signals unavailable right now.', scanning: false };
   const missing = h.unavailablePackages ?? 0;
   if (missing > 0) {
     // Never claim a clean result for the whole app when part of it is unknown.
     const rest = h.signals.length > 0 ? `${plural(h.signals.length, 'history signal')} in the others.` : 'None of the others show a trust downgrade or first-time publisher.';
-    return { tone: 'ready', message: `History is unavailable for ${plural(missing, 'package')}. ${rest}` };
+    return { tone: 'ready', message: `History is unavailable for ${plural(missing, 'package')}. ${rest}`, scanning: false };
   }
-  if (h.signals.length === 0) return { tone: 'ready', message: 'No trust downgrades or first-time publishers in your locked versions.' };
-  return { tone: 'ready', message: `${plural(h.signals.length, 'history signal')} in your locked versions.` };
+  if (h.signals.length === 0) return { tone: 'ready', message: 'No trust downgrades or first-time publishers in your locked versions.', scanning: false };
+  return { tone: 'ready', message: `${plural(h.signals.length, 'history signal')} in your locked versions.`, scanning: false };
+}
+
+/** The URL if it parses and is https, else null: links from the API never become javascript: or http: hrefs. */
+export function httpsUrl(value: string): string | null {
+  try {
+    return new URL(value).protocol === 'https:' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export const MAX_BARS = 500;
+
+/** Bar counts for the barcode strip, capped; the bot share is kept and a non-zero bot count shows at least one bar. */
+export function barcodeBars(accounts: number, botAccounts: number): { plain: number; bots: number } {
+  if (accounts <= MAX_BARS) return { plain: accounts - botAccounts, bots: botAccounts };
+  const bots = botAccounts > 0 ? Math.max(1, Math.round((botAccounts / accounts) * MAX_BARS)) : 0;
+  return { plain: MAX_BARS - bots, bots };
 }
 
 export function errorForStatus(status: number): string {

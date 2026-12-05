@@ -8,6 +8,9 @@ import {
   concentrationLine,
   errorForStatus,
   historyView,
+  httpsUrl,
+  barcodeBars,
+  MAX_BARS,
   overlayLocalCounts,
   percent,
   plural,
@@ -100,23 +103,63 @@ test('concentrationLine gives counts only', () => {
   assert.equal(concentrationLine({ maxPackagesPerAccount: 0, accountsWith10Plus: 0 }), '');
 });
 
-test('historyView covers ready, partial, pending, exhausted and unavailable', () => {
+test('historyView covers ready, partial, pending, exhausted, stopped and unavailable', () => {
   const sig = { kind: 'trust-downgrade' as const, name: 'a', version: '1.0.0', publisher: 'bob' };
-  assert.deepEqual(historyView({ status: 'ready', signals: [] }, false), {
+  assert.deepEqual(historyView({ status: 'ready', signals: [] }, 'polling'), {
     tone: 'ready',
     message: 'No trust downgrades or first-time publishers in your locked versions.',
+    scanning: false,
   });
-  assert.deepEqual(historyView({ status: 'ready', signals: [sig] }, false), { tone: 'ready', message: '1 history signal in your locked versions.' });
-  const partial = historyView({ status: 'ready', signals: [], unavailablePackages: 2 }, false);
+  assert.deepEqual(historyView({ status: 'ready', signals: [sig] }, 'polling'), {
+    tone: 'ready',
+    message: '1 history signal in your locked versions.',
+    scanning: false,
+  });
+  const partial = historyView({ status: 'ready', signals: [], unavailablePackages: 2 }, 'polling');
   assert.equal(partial.tone, 'ready');
   assert.equal(partial.message, 'History is unavailable for 2 packages. None of the others show a trust downgrade or first-time publisher.');
   assert.doesNotMatch(partial.message, /^No /);
-  assert.deepEqual(historyView({ status: 'pending', pendingPackages: 7 }, false), {
+  assert.deepEqual(historyView({ status: 'pending', pendingPackages: 7 }, 'polling'), {
     tone: 'pending',
     message: 'History: backfilling 7 packages, checking again in 15 s',
+    scanning: true,
   });
-  assert.deepEqual(historyView({ status: 'pending', pendingPackages: 7 }, true), { tone: 'pending', message: 'History still backfilling. Reload later.' });
-  assert.deepEqual(historyView({ status: 'unavailable' }, false), { tone: 'unavailable', message: 'History signals unavailable right now.' });
+  assert.deepEqual(historyView({ status: 'pending', pendingPackages: 7 }, 'exhausted'), {
+    tone: 'pending',
+    message: 'History still backfilling. Reload later.',
+    scanning: false,
+  });
+  // a failed poll stops for good: no promise of another check, scan off
+  assert.deepEqual(historyView({ status: 'pending', pendingPackages: 7 }, 'stopped'), {
+    tone: 'pending',
+    message: 'History check stopped. Reload later.',
+    scanning: false,
+  });
+  assert.deepEqual(historyView({ status: 'unavailable' }, 'polling'), {
+    tone: 'unavailable',
+    message: 'History signals unavailable right now.',
+    scanning: false,
+  });
+});
+
+test('httpsUrl accepts only https links', () => {
+  assert.equal(httpsUrl('https://docs.npmjs.com/trusted-publishers'), 'https://docs.npmjs.com/trusted-publishers');
+  assert.equal(httpsUrl('javascript:alert(1)'), null);
+  assert.equal(httpsUrl('http://example.com/'), null);
+  assert.equal(httpsUrl('not a url'), null);
+  assert.equal(httpsUrl(''), null);
+  assert.equal(httpsUrl(42 as unknown as string), null);
+});
+
+test('barcodeBars caps the strip and keeps the bot share', () => {
+  assert.equal(MAX_BARS, 500);
+  assert.deepEqual(barcodeBars(18, 1), { plain: 17, bots: 1 });
+  assert.deepEqual(barcodeBars(0, 0), { plain: 0, bots: 0 });
+  const big = barcodeBars(10_000, 1_000);
+  assert.equal(big.plain + big.bots, 500);
+  assert.equal(big.bots, 50);
+  // a single bot in a huge app still shows
+  assert.equal(barcodeBars(100_000, 1).bots, 1);
 });
 
 test('errorForStatus maps server answers to plain messages', () => {

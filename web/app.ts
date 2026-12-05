@@ -4,6 +4,7 @@ import { LockfileError, parseLockfile } from '../src/core/lockfile.ts';
 import type { Report } from '../src/core/report.ts';
 import type { ParsedLockfile } from '../src/core/types.ts';
 import type { TrendPoint } from '../src/server/store.ts';
+import type { PollState } from './helpers.ts';
 import {
   FIX_SETTINGS,
   MAX_FILE_BYTES,
@@ -12,9 +13,11 @@ import {
   POLL_INTERVAL_MS,
   TREND_WEEKS,
   barFraction,
+  barcodeBars,
   concentrationLine,
   errorForStatus,
   historyView,
+  httpsUrl,
   overlayLocalCounts,
   percent,
   plural,
@@ -60,7 +63,15 @@ function clearError(): void {
 
 // ---------- rendering ----------
 
+let countFrame = 0; // the running count-up, cancelled when a new file arrives
+
+function stopCountUp(): void {
+  cancelAnimationFrame(countFrame);
+  countFrame = 0;
+}
+
 function countUp(node: HTMLElement, target: number): void {
+  stopCountUp();
   if (reducedMotion.matches || target === 0) {
     node.textContent = target.toLocaleString('en-US');
     return;
@@ -70,9 +81,9 @@ function countUp(node: HTMLElement, target: number): void {
     const p = Math.min(1, (t - start) / 600);
     const eased = 1 - (1 - p) ** 3;
     node.textContent = Math.round(target * eased).toLocaleString('en-US');
-    if (p < 1) requestAnimationFrame(tick);
+    countFrame = p < 1 ? requestAnimationFrame(tick) : 0;
   };
-  requestAnimationFrame(tick);
+  countFrame = requestAnimationFrame(tick);
 }
 
 function renderAccounts(r: Report, animate: boolean): void {
@@ -82,9 +93,11 @@ function renderAccounts(r: Report, animate: boolean): void {
   else numeral.textContent = accounts.toLocaleString('en-US');
   $('headline-text').textContent = `npm ${accounts === 1 ? 'account' : 'accounts'} can publish code into this app`;
 
-  // One bar per account; bots last and muted. The number carries the meaning, so this is aria-hidden.
+  // One bar per account up to a cap; bots last and muted. The number carries the meaning, so this is aria-hidden.
+  const bars = barcodeBars(accounts, botAccounts);
   const frag = document.createDocumentFragment();
-  for (let i = 0; i < accounts; i++) frag.append(el('span', i >= accounts - botAccounts ? 'bar bot' : 'bar'));
+  for (let i = 0; i < bars.plain; i++) frag.append(el('span', 'bar'));
+  for (let i = 0; i < bars.bots; i++) frag.append(el('span', 'bar bot'));
   $('barcode').replaceChildren(frag);
 
   $('bots').textContent = botAccounts === 0 ? 'None of them look like bots.' : `${botAccounts.toLocaleString('en-US')} ${botAccounts === 1 ? 'looks like a bot' : 'look like bots'}.`;
@@ -160,12 +173,12 @@ function renderManifest(r: Report): void {
   $('manifest-empty').hidden = rows.length > 0;
 }
 
-function renderHistory(r: Report, exhausted: boolean): void {
+function renderHistory(r: Report, poll: PollState): void {
   const h = r.history;
-  const view = historyView(h, exhausted);
+  const view = historyView(h, poll);
   const panel = $('history');
   panel.dataset.tone = view.tone;
-  panel.dataset.scanning = String(h.status === 'pending' && !exhausted);
+  panel.dataset.scanning = String(view.scanning);
   $('history-msg').textContent = view.message;
   const list = $('signals');
   list.replaceChildren();
@@ -197,10 +210,16 @@ function renderFixes(r: Report): void {
       const setting = FIX_SETTINGS[f.id];
       if (setting) li.append(el('code', 'chip fix-setting', setting));
       li.append(el('p', 'fix-detail', f.detail));
-      const a = el('a', 'fix-link', f.docsUrl.replace(/^https:\/\//, ''));
-      a.href = f.docsUrl;
-      a.rel = 'noreferrer';
-      li.append(a);
+      // The URL comes from the API response: link it only when it is https, otherwise show it as text.
+      const href = httpsUrl(f.docsUrl);
+      if (href) {
+        const a = el('a', 'fix-link', href.replace(/^https:\/\//, ''));
+        a.href = href;
+        a.rel = 'noreferrer';
+        li.append(a);
+      } else {
+        li.append(el('span', 'fix-link', String(f.docsUrl)));
+      }
       return li;
     }),
   );
@@ -211,7 +230,7 @@ function renderReport(r: Report): void {
   renderAccounts(r, true);
   renderStats(r);
   renderManifest(r);
-  renderHistory(r, false);
+  renderHistory(r, 'polling');
   renderScripts(r);
   renderFixes(r);
 }
@@ -290,15 +309,19 @@ const wait = (ms: number, signal: AbortSignal) =>
 
 let current: AbortController | undefined;
 
-async function readParsed(file: File): Promise<ParsedLockfile | null> {
+// Every write after an await checks the signal: a newer file owns the status line.
+async function readParsed(file: File, signal: AbortSignal): Promise<ParsedLockfile | null> {
   if (file.size > MAX_FILE_BYTES) {
     showError('That file is larger than 10 MB. Choose your package-lock.json.');
     return null;
   }
   setStatus('Reading lockfile…');
   try {
-    return parseLockfile(await file.text());
+    const text = await file.text();
+    if (signal.aborted) return null;
+    return parseLockfile(text);
   } catch (err) {
+    if (signal.aborted) return null;
     if (err instanceof LockfileError) {
       showError(err.message === 'lockfile is not valid JSON' ? 'That file is not JSON. Choose your package-lock.json.' : err.message);
     } else {
@@ -313,10 +336,11 @@ async function analyse(file: File): Promise<void> {
   const controller = new AbortController();
   current = controller;
   const { signal } = controller;
+  stopCountUp();
   clearError();
   hideReport();
 
-  const parsed = await readParsed(file);
+  const parsed = await readParsed(file, signal);
   if (!parsed || signal.aborted) return;
   if (parsed.packages.length === 0) {
     showError('This lockfile has no registry packages to check.');
@@ -329,6 +353,7 @@ async function analyse(file: File): Promise<void> {
 
   const body = JSON.stringify(toRequestBody(parsed));
   setStatus(`Looking up ${plural(parsed.packages.length, 'package')}…`);
+  let shown: Report | undefined; // last rendered report, so a failed poll can stop its history panel
   try {
     for (let post = 1; ; post++) {
       const report = overlayLocalCounts(await postReport(body, signal), parsed);
@@ -337,9 +362,10 @@ async function analyse(file: File): Promise<void> {
         renderReport(report);
         setStatus(`Report ready: ${plural(report.totals.accounts, 'npm account')} can publish code into this app.`);
       }
+      shown = report;
       const pending = report.history.status === 'pending';
       const exhausted = pending && post >= MAX_POSTS;
-      renderHistory(report, exhausted);
+      renderHistory(report, exhausted ? 'exhausted' : 'polling');
       if (!pending) {
         if (post > 1) {
           setStatus('Publish history is ready.');
@@ -352,6 +378,7 @@ async function analyse(file: File): Promise<void> {
     }
   } catch (err) {
     if (signal.aborted) return;
+    if (shown) renderHistory(shown, 'stopped'); // polling has ended for good: say so and stop the scan
     showError(err instanceof ApiError ? err.message : 'Something went wrong. Try again.');
   }
 }

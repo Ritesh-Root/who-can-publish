@@ -49,6 +49,11 @@
   box-sizing: border-box;
 }
 
+/* Layout rules below set display on elements that are also toggled with the hidden attribute. */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   background: var(--ink);
