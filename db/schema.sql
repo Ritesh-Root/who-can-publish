@@ -1,4 +1,4 @@
--- who-can-publish history layer. Needs TimescaleDB 2.10+ (Tiger Cloud). Safe to re-run.
+-- who-can-publish history layer. Needs TimescaleDB 2.13+ (Tiger Cloud). Safe to re-run.
 
 CREATE TABLE IF NOT EXISTS packages (
   name        text PRIMARY KEY,

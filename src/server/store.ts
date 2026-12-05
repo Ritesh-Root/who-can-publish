@@ -22,8 +22,42 @@ type PublishRecord = {
 
 const BATCH = 1000;
 
+const noop = () => {};
+const TLS_ERROR = 'DATABASE_URL has unsupported TLS parameters';
+
+// The connection string would override our ssl option, so refuse anything that weakens or reshapes TLS.
+// Messages never include the URL: it carries credentials.
+function assertSafeTls(databaseUrl: string): void {
+  let params: URLSearchParams;
+  try {
+    params = new URL(databaseUrl).searchParams;
+  } catch {
+    throw new Error('DATABASE_URL is not a valid URL');
+  }
+  const mode = params.get('sslmode');
+  if (
+    params.has('uselibpqcompat') ||
+    params.has('ssl') ||
+    params.has('sslnegotiation') ||
+    (mode !== null && mode !== 'require' && mode !== 'verify-full')
+  ) {
+    throw new Error(TLS_ERROR);
+  }
+}
+
 export function pgStore(databaseUrl: string): Store & { close(): Promise<void> } {
-  const pool = new pg.Pool({ connectionString: databaseUrl, max: 5, ssl: { rejectUnauthorized: true } });
+  return createPgStore(databaseUrl, (cfg) => new pg.Pool(cfg));
+}
+
+// Pool factory is injectable so unit tests run without a database.
+export function createPgStore(
+  databaseUrl: string,
+  makePool: (cfg: pg.PoolConfig) => pg.Pool,
+): Store & { close(): Promise<void> } {
+  assertSafeTls(databaseUrl);
+  const pool = makePool({ connectionString: databaseUrl, max: 5, ssl: { rejectUnauthorized: true } });
+  // An idle client dying must not crash the process; its details may hold the connection string.
+  pool.on('error', noop);
 
   return {
     async history(names) {
@@ -57,6 +91,8 @@ export function pgStore(databaseUrl: string): Store & { close(): Promise<void> }
 
     async saveHistory(name, rows) {
       const client = await pool.connect();
+      client.on('error', noop);
+      let failure: Error | undefined;
       try {
         await client.query('BEGIN');
         for (let i = 0; i < rows.length; i += BATCH) {
@@ -83,10 +119,14 @@ export function pgStore(databaseUrl: string): Store & { close(): Promise<void> }
         );
         await client.query('COMMIT');
       } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        failure = err instanceof Error ? err : new Error('saveHistory failed');
+        await client.query('ROLLBACK').catch(noop);
         throw err;
       } finally {
-        client.release();
+        client.removeListener('error', noop);
+        // Passing an error makes the pool discard the client instead of reusing it.
+        if (failure) client.release(failure);
+        else client.release();
       }
     },
 

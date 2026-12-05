@@ -7,13 +7,26 @@ import type { PublishRow } from '../src/core/types.ts';
 
 const url = process.env.DATABASE_URL_TEST;
 
+// schema.sql has no semicolons inside literals, so splitting on statement ends is safe.
+function statements(sql: string): string[] {
+  return sql
+    .split('\n')
+    .filter((l) => !l.trimStart().startsWith('--'))
+    .join('\n')
+    .split(/;\s*(?:\n|$)/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
 // Runs only against a scratch Timescale database named by DATABASE_URL_TEST.
 test('store round-trips history and serves the weekly trend', { skip: !url }, async () => {
   const schema = `wcp_${process.pid}_${Date.now()}`;
   const admin = new pg.Pool({ connectionString: url!, max: 1, ssl: { rejectUnauthorized: true } });
   try {
     await admin.query(`CREATE SCHEMA ${schema}`);
-    await admin.query(`SET search_path TO ${schema}, public; ${readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8')}`);
+    // One statement per query() call: never send multi-statement strings.
+    await admin.query(`SET search_path TO ${schema}, public`);
+    for (const stmt of statements(readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8'))) await admin.query(stmt);
     // pgStore pools use their own connections, so point them at the scratch schema via libpq options.
     const u = new URL(url!);
     u.searchParams.set('options', `-c search_path=${schema},public`);
@@ -28,7 +41,7 @@ test('store round-trips history and serves the weekly trend', { skip: !url }, as
     assert.deepEqual((await scoped.history(['demo', 'other'])).get('demo'), rows);
     await scoped.markUnavailable('other');
     assert.equal((await scoped.history(['other'])).size, 0);
-    await admin.query(`SET search_path TO ${schema}, public; CALL refresh_continuous_aggregate('trusted_weekly', NULL, NULL)`);
+    await admin.query(`CALL refresh_continuous_aggregate('trusted_weekly', NULL, NULL)`);
     const trend = await scoped.trend();
     assert.equal(trend.length, 1);
     assert.deepEqual([trend[0]!.total, trend[0]!.trusted], [2, 1]);

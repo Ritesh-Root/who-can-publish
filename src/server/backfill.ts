@@ -4,6 +4,7 @@ import type { Store } from './store.ts';
 
 const REGISTRY = 'https://registry.npmjs.org/';
 const TIMEOUT_MS = 30_000;
+const MAX_QUEUE = 10_000;
 
 // Reads at most maxBytes; returns null (and cancels the stream) once over the limit.
 async function readLimited(res: Response, maxBytes: number): Promise<string | null> {
@@ -14,7 +15,8 @@ async function readLimited(res: Response, maxBytes: number): Promise<string | nu
   }
   if (!res.body) return '';
   const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
+  const decoder = new TextDecoder();
+  let text = '';
   let total = 0;
   for (;;) {
     const { done, value } = await reader.read();
@@ -24,9 +26,9 @@ async function readLimited(res: Response, maxBytes: number): Promise<string | nu
       await reader.cancel().catch(() => {});
       return null;
     }
-    chunks.push(value);
+    text += decoder.decode(value, { stream: true });
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return text + decoder.decode();
 }
 
 export function createBackfill(opts: {
@@ -36,6 +38,8 @@ export function createBackfill(opts: {
   concurrency?: number;
   maxBytes?: number;
   rememberLimit?: number;
+  refetchAfterMs?: number;
+  now?: () => number;
 }): { enqueue(names: string[]): void; inFlight(): number; idle(): Promise<void> } {
   const { store, userAgent } = opts;
   const doFetch = opts.fetch ?? fetch;
@@ -43,34 +47,39 @@ export function createBackfill(opts: {
   const maxBytes = opts.maxBytes ?? 50 * 1024 * 1024;
 
   const rememberLimit = opts.rememberLimit ?? 100_000;
+  const refetchAfterMs = opts.refetchAfterMs ?? 600_000;
+  const now = opts.now ?? Date.now;
 
   const pending = new Set<string>(); // queued or running
-  const finished = new Set<string>(); // saved or marked unavailable; Set keeps insertion order, oldest evicted first
+  // Name -> finish time, oldest first (Map keeps insertion order). Holds saved, 404d and over-limit names.
+  const finished = new Map<string, number>();
   const queue: string[] = [];
   let running = 0;
   let waiters: (() => void)[] = [];
 
+  // Resolves true when the name is settled (remember it), false when the failure is transient (retry later).
   // Errors are swallowed on purpose: package names must never reach logs.
-  async function work(name: string): Promise<void> {
+  async function work(name: string): Promise<boolean> {
     try {
       const res = await doFetch(REGISTRY + encodeName(name), {
         headers: { 'user-agent': userAgent, accept: 'application/json' },
         signal: AbortSignal.timeout(TIMEOUT_MS),
+        redirect: 'error',
       });
       if (!res.ok) {
         await res.body?.cancel().catch(() => {});
-        await store.markUnavailable(name);
-        return;
+        return res.status === 404; // 404 is remembered in memory only; 429/5xx etc. retry
       }
       const text = await readLimited(res, maxBytes);
       if (text === null) {
         await store.markUnavailable(name);
-        return;
+        return true;
       }
       const rows = publishRows(JSON.parse(text)).filter((r) => r.name === name);
       await store.saveHistory(name, rows);
+      return true;
     } catch {
-      await store.markUnavailable(name).catch(() => {});
+      return false;
     }
   }
 
@@ -78,11 +87,14 @@ export function createBackfill(opts: {
     while (running < concurrency && queue.length > 0) {
       const name = queue.shift()!;
       running++;
-      void work(name).finally(() => {
+      void work(name).then((settled) => {
         running--;
         pending.delete(name);
-        finished.add(name);
-        if (finished.size > rememberLimit) finished.delete(finished.values().next().value!);
+        if (settled) {
+          finished.delete(name);
+          finished.set(name, now());
+          if (finished.size > rememberLimit) finished.delete(finished.keys().next().value!);
+        }
         pump();
       });
     }
@@ -96,7 +108,10 @@ export function createBackfill(opts: {
   return {
     enqueue(names) {
       for (const name of names) {
-        if (!isValidName(name) || pending.has(name) || finished.has(name)) continue;
+        if (!isValidName(name) || pending.has(name)) continue;
+        const at = finished.get(name);
+        if (at !== undefined && now() - at < refetchAfterMs) continue;
+        if (queue.length >= MAX_QUEUE) continue;
         pending.add(name);
         queue.push(name);
       }

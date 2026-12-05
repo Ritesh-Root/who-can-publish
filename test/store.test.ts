@@ -1,0 +1,94 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import type pg from 'pg';
+import { createPgStore } from '../src/server/store.ts';
+import type { PublishRow } from '../src/core/types.ts';
+
+const URL_OK = 'postgres://user:pw@secret-host.invalid:5432/db?sslmode=require';
+
+type FakeClient = EventEmitter & { query: (sql: string) => Promise<unknown>; release: (err?: Error | boolean) => void };
+
+function fake(failOn?: string) {
+  const releases: unknown[][] = [];
+  const errorListenersDuringQuery: number[] = [];
+  const client = new EventEmitter() as FakeClient;
+  client.query = async (sql: string) => {
+    errorListenersDuringQuery.push(client.listenerCount('error'));
+    if (failOn && sql.includes(failOn)) throw new Error('boom');
+    return { rows: [] };
+  };
+  client.release = (...a: unknown[]) => void releases.push(a);
+  const pool = Object.assign(new EventEmitter(), {
+    connect: async () => client,
+    query: async () => ({ rows: [] }),
+    end: async () => {},
+  });
+  let cfg: pg.PoolConfig | undefined;
+  const make = (c: pg.PoolConfig) => ((cfg = c), pool as unknown as pg.Pool);
+  return { pool, client, releases, errorListenersDuringQuery, make, cfg: () => cfg };
+}
+
+const row: PublishRow = { name: 'p', version: '1.0.0', publishedAt: '2024-01-01T00:00:00.000Z', publisher: 'a', trusted: false, provenance: false, installScript: false };
+
+test('pool config: max 5 and verified TLS', () => {
+  const f = fake();
+  createPgStore(URL_OK, f.make);
+  assert.equal(f.cfg()?.max, 5);
+  assert.deepEqual(f.cfg()?.ssl, { rejectUnauthorized: true });
+});
+
+test('an error event on the pool does not throw', () => {
+  const f = fake();
+  createPgStore(URL_OK, f.make);
+  assert.doesNotThrow(() => f.pool.emit('error', new Error('idle client died')));
+});
+
+test('saveHistory: client errors are swallowed while checked out, and a failure releases the client with the error', async () => {
+  const f = fake('INSERT INTO publishes');
+  const store = createPgStore(URL_OK, f.make);
+  await assert.rejects(store.saveHistory('p', [row]), /boom/);
+  assert.ok(f.errorListenersDuringQuery.every((n) => n > 0));
+  assert.equal(f.releases.length, 1);
+  assert.ok(f.releases[0]![0] instanceof Error);
+  assert.equal(f.client.listenerCount('error'), 0);
+});
+
+test('saveHistory: success releases the client without an error argument', async () => {
+  const f = fake();
+  const store = createPgStore(URL_OK, f.make);
+  await store.saveHistory('p', [row]);
+  assert.deepEqual(f.releases, [[]]);
+});
+
+for (const [qs, bad] of [
+  ['sslmode=no-verify', true],
+  ['sslmode=disable', true],
+  ['sslmode=prefer', true],
+  ['sslmode=require&uselibpqcompat=true', true],
+  ['sslmode=require&ssl=false', true],
+  ['sslmode=require&sslnegotiation=direct', true],
+  ['uselibpqcompat=true', true],
+  ['sslmode=require', false],
+  ['sslmode=verify-full', false],
+  ['', false],
+] as const) {
+  test(`TLS parameters "${qs}" ${bad ? 'are rejected' : 'are accepted'}`, () => {
+    const f = fake();
+    const url = `postgres://user:pw@secret-host.invalid:5432/db${qs ? `?${qs}` : ''}`;
+    if (!bad) return void assert.doesNotThrow(() => createPgStore(url, f.make));
+    assert.throws(
+      () => createPgStore(url, f.make),
+      (e: Error) => e.message === 'DATABASE_URL has unsupported TLS parameters' && !e.message.includes('secret-host'),
+    );
+    assert.equal(f.cfg(), undefined, 'no pool created');
+  });
+}
+
+test('an unparseable URL is rejected without echoing it', () => {
+  const f = fake();
+  assert.throws(
+    () => createPgStore('not a url secret-token', f.make),
+    (e: Error) => !e.message.includes('secret-token'),
+  );
+});

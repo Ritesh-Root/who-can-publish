@@ -12,13 +12,14 @@ const fixture: unknown = JSON.parse(fixtureText);
 function fakeStore() {
   const saved = new Map<string, PublishRow[]>();
   const unavailable: string[] = [];
+  const calls: string[] = [];
   const store: Store = {
-    history: async () => new Map(),
-    saveHistory: async (name, rows) => void saved.set(name, rows),
-    markUnavailable: async (name) => void unavailable.push(name),
-    trend: async (): Promise<TrendPoint[]> => [],
+    history: async () => (calls.push('history'), new Map()),
+    saveHistory: async (name, rows) => void (calls.push('save'), saved.set(name, rows)),
+    markUnavailable: async (name) => void (calls.push('unavailable'), unavailable.push(name)),
+    trend: async (): Promise<TrendPoint[]> => (calls.push('trend'), []),
   };
-  return { store, saved, unavailable };
+  return { store, saved, unavailable, calls };
 }
 
 const ok = (text: string, headers: Record<string, string> = {}) => new Response(text, { status: 200, headers });
@@ -83,21 +84,87 @@ test('saveHistory receives publishRows(packument) for the queued name', async ()
   assert.deepEqual(unavailable, []);
 });
 
-test('404 marks the package unavailable', async () => {
-  const { store, saved, unavailable } = fakeStore();
+test('404 never touches the store: nothing about a 404d name is persisted', async () => {
+  const { store, calls } = fakeStore();
   const bf = createBackfill({ store, fetch: (async () => new Response('nope', { status: 404 })) as typeof fetch, userAgent: 'ua' });
   bf.enqueue(['gone']);
   await bf.idle();
-  assert.deepEqual(unavailable, ['gone']);
-  assert.equal(saved.size, 0);
+  assert.deepEqual(calls, []);
 });
 
-test('a thrown fetch error marks the package unavailable', async () => {
-  const { store, unavailable } = fakeStore();
-  const bf = createBackfill({ store, fetch: (async () => { throw new Error('boom'); }) as typeof fetch, userAgent: 'ua' });
+for (const status of [429, 500, 503]) {
+  test(`HTTP ${status} is transient: no store call, and a re-enqueue refetches at once`, async () => {
+    const { store, calls } = fakeStore();
+    let n = 0;
+    const bf = createBackfill({ store, fetch: (async () => (n++, new Response('', { status }))) as typeof fetch, userAgent: 'ua' });
+    bf.enqueue(['x']);
+    await bf.idle();
+    bf.enqueue(['x']);
+    await bf.idle();
+    assert.equal(n, 2);
+    assert.deepEqual(calls, []);
+  });
+}
+
+test('a thrown fetch error is transient: no store call, retried on re-enqueue', async () => {
+  const { store, calls } = fakeStore();
+  let n = 0;
+  const bf = createBackfill({ store, fetch: (async () => { n++; throw new Error('boom'); }) as typeof fetch, userAgent: 'ua' });
   bf.enqueue(['x']);
   await bf.idle();
-  assert.deepEqual(unavailable, ['x']);
+  bf.enqueue(['x']);
+  await bf.idle();
+  assert.equal(n, 2);
+  assert.deepEqual(calls, []);
+});
+
+test('a saveHistory throw is transient: no markUnavailable, retried on re-enqueue', async () => {
+  const { store, calls } = fakeStore();
+  store.saveHistory = async () => { calls.push('save'); throw new Error('db down'); };
+  let n = 0;
+  const bf = createBackfill({ store, fetch: (async () => (n++, ok(fixtureText))) as typeof fetch, userAgent: 'ua' });
+  bf.enqueue(['demo-widget']);
+  await bf.idle();
+  bf.enqueue(['demo-widget']);
+  await bf.idle();
+  assert.equal(n, 2);
+  assert.deepEqual(calls, ['save', 'save']);
+});
+
+test('the fetch refuses redirects', async () => {
+  const { store } = fakeStore();
+  let redirect: string | undefined;
+  const bf = createBackfill({ store, fetch: (async (_u: string, init?: RequestInit) => ((redirect = init?.redirect), ok(fixtureText))) as typeof fetch, userAgent: 'ua' });
+  bf.enqueue(['a']);
+  await bf.idle();
+  assert.equal(redirect, 'error');
+});
+
+test('names over the 10,000 queue cap are dropped silently', async () => {
+  const { store } = fakeStore();
+  let n = 0;
+  const bf = createBackfill({ store, fetch: (async () => (n++, new Response('', { status: 404 }))) as typeof fetch, userAgent: 'ua' });
+  bf.enqueue(Array.from({ length: 10_001 }, (_, i) => `p${i}`));
+  await bf.idle();
+  assert.equal(n, 10_000);
+});
+
+test('finished names are re-fetched only after refetchAfterMs', async () => {
+  const { store } = fakeStore();
+  let t = 1_000_000;
+  let n = 0;
+  const bf = createBackfill({ store, fetch: (async () => (n++, ok(fixtureText))) as typeof fetch, userAgent: 'ua', now: () => t });
+  bf.enqueue(['a']);
+  await bf.idle();
+  assert.equal(n, 1);
+  t += 9 * 60_000;
+  bf.enqueue(['a']);
+  await bf.idle();
+  assert.equal(n, 1);
+  t += 2 * 60_000;
+  bf.enqueue(['a']);
+  await bf.idle();
+  assert.equal(n, 2);
 });
 
 test('invalid package names are dropped silently, without a fetch', async () => {
@@ -145,12 +212,29 @@ test('a streamed body above maxBytes with no content-length is cancelled and mar
   assert.ok(sent <= 240, `read too far: ${sent}`);
 });
 
-test('unparseable JSON marks the package unavailable', async () => {
-  const { store, unavailable } = fakeStore();
+test('unparseable JSON is transient: no store call', async () => {
+  const { store, calls } = fakeStore();
   const bf = createBackfill({ store, fetch: (async () => ok('<html>')) as typeof fetch, userAgent: 'ua' });
   bf.enqueue(['x']);
   await bf.idle();
-  assert.deepEqual(unavailable, ['x']);
+  assert.deepEqual(calls, []);
+});
+
+test('a multi-byte character split across chunks still parses', async () => {
+  const { store, saved } = fakeStore();
+  const bytes = new TextEncoder().encode(JSON.stringify({ name: 'demo', versions: { '1.0.0': { _npmUser: { name: 'é-fake' } } }, time: { '1.0.0': '2024-01-01T00:00:00Z' } }));
+  const cut = bytes.indexOf(0xc3) + 1;
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(bytes.slice(0, cut));
+      c.enqueue(bytes.slice(cut));
+      c.close();
+    },
+  });
+  const bf = createBackfill({ store, fetch: (async () => new Response(body, { status: 200 })) as typeof fetch, userAgent: 'ua' });
+  bf.enqueue(['demo']);
+  await bf.idle();
+  assert.equal(saved.get('demo')?.[0]?.publisher, 'é-fake');
 });
 
 test('idle resolves immediately when nothing is queued, and never logs package names', async () => {
@@ -202,4 +286,16 @@ test('rememberLimit evicts the oldest finished name first', async () => {
   await bf.idle();
   assert.equal(urls.length, 4);
   assert.ok(urls[3]!.endsWith('/a'));
+});
+
+test('an over-limit name is remembered as finished: re-enqueue within the window makes no fetch', async () => {
+  const { store, unavailable } = fakeStore();
+  let n = 0;
+  const bf = createBackfill({ store, fetch: (async () => (n++, new Response('x', { status: 200, headers: { 'content-length': '1000' } }))) as typeof fetch, userAgent: 'ua', maxBytes: 100 });
+  bf.enqueue(['big']);
+  await bf.idle();
+  bf.enqueue(['big']);
+  await bf.idle();
+  assert.equal(n, 1);
+  assert.deepEqual(unavailable, ['big']);
 });
