@@ -32,6 +32,7 @@ test('an unusable DATABASE_URL, PORT or BACKFILL_CONCURRENCY exits 2 without ech
     { PORT: 'port-secret' },
     { PORT: '70000' },
     { BACKFILL_CONCURRENCY: '0' },
+    { BACKFILL_CONCURRENCY: '5' },
     { BACKFILL_CONCURRENCY: 'conc-secret' },
   ];
   for (const bad of cases) {

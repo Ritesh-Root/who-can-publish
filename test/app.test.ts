@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { clientIp, createHandler } from '../src/server/app.ts';
+import { clientIp, createHandler, ipKey } from '../src/server/app.ts';
 import { historySignals } from '../src/core/history.ts';
 import type { Facts } from '../src/core/facts.ts';
 import type { Store, TrendPoint } from '../src/server/store.ts';
@@ -37,36 +37,53 @@ type Opts = {
   failed?: Set<string>;
   now?: () => number;
   staticRoot?: string;
+  hasCached?: Set<string>; // "name@version" the facts client reports as cached
+  blockNames?: Set<string>; // facts.version for these names waits for release()
+  blockCollabNames?: Set<string>; // same for facts.collaborators
+  hang?: boolean; // every store promise never settles
+  deadlineMs?: number;
+  storeTimeoutMs?: number;
 };
 
 async function start(o: Opts = {}) {
   const factCalls: string[] = [];
   const enqueued: string[][] = [];
-  const facts: Facts = {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let trendCalls = 0;
+  const never = <T>() => new Promise<T>(() => {});
+  const facts: Facts & { has?: (name: string, version: string) => boolean } = {
+    ...(o.hasCached ? { has: (n: string, v: string) => o.hasCached!.has(`${n}@${v}`) } : {}),
     async version(name, version) {
       factCalls.push(`v:${name}@${version}`);
+      if (o.blockNames?.has(name)) await gate;
       if (o.notFound?.has(name)) return 'not-found';
       if (o.failed?.has(name)) return 'failed';
       return { name, version, publisher: 'pub', trusted: false, provenance: false, installScript: false } satisfies VersionFacts;
     },
     async collaborators(name) {
       factCalls.push(`c:${name}`);
+      if (o.blockCollabNames?.has(name)) await gate;
       if (o.notFound?.has(name)) return 'not-found';
       return ['alice', 'bob'];
     },
   };
   const store: Store = {
     async history(names) {
+      if (o.hang) return never();
       if (o.historyThrows) throw new Error('db down secret-host');
       return new Map([...(o.history ?? new Map())].filter(([n]) => names.includes(n)));
     },
     async unavailable(names) {
+      if (o.hang) return never();
       if (o.unavailableThrows) throw new Error('db down secret-host');
       return new Set(names.filter((n) => o.unavailable?.has(n)));
     },
     saveHistory: async () => {},
     markUnavailable: async () => {},
     async trend() {
+      trendCalls++;
+      if (o.hang) return never();
       if (o.trendThrows) throw new Error('db down secret-host');
       return o.trend ?? [];
     },
@@ -74,14 +91,14 @@ async function start(o: Opts = {}) {
   const backfill: Backfill = { enqueue: (names) => void enqueued.push([...names]), inFlight: () => 0, idle: async () => {} };
   const allowedHosts: string[] = [];
   const server = http.createServer(
-    createHandler({ store, backfill, facts, allowedHosts, staticRoot: o.staticRoot ?? '/nonexistent-static-root', now: o.now }),
+    createHandler({ store, backfill, facts, allowedHosts, staticRoot: o.staticRoot ?? '/nonexistent-static-root', now: o.now, deadlineMs: o.deadlineMs, storeTimeoutMs: o.storeTimeoutMs }),
   );
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address() as AddressInfo;
   allowedHosts.push(`127.0.0.1:${port}`);
   const url = `http://127.0.0.1:${port}`;
   return {
-    url, port, factCalls, enqueued,
+    url, port, factCalls, enqueued, release, trendCalls: () => trendCalls,
     close: () => new Promise<void>((r) => (server.closeAllConnections(), server.close(() => r()))),
     post: (body: unknown, headers: Record<string, string> = {}) =>
       fetch(`${url}/api/report`, {
@@ -523,4 +540,157 @@ test('no logging: a 404-ing package name never reaches console.log or console.er
   }
   assert.ok(!lines.join('\n').includes('ghost-pkg-xyz'), lines.join('\n'));
   assert.ok(!lines.join('\n').includes('secret-host'));
+});
+
+const many = (n: number, prefix = 'p'): Item[] => Array.from({ length: n }, (_, i) => ({ name: `${prefix}${i}`, version: '1.0.0', hasInstallScript: false }));
+const until = async (cond: () => boolean) => {
+  for (let i = 0; i < 400 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(cond(), 'condition not reached');
+};
+
+test('R28a: uncached lookups are budgeted at 5,000 per rolling 10 minutes per client, before any lookup', async () => {
+  let t = 1_000_000;
+  await withServer({ now: () => t }, async (s) => {
+    assert.equal((await s.post({ packages: many(3000) })).status, 200);
+    t += 5 * 60_000;
+    assert.equal((await s.post({ packages: many(2000, 'q') })).status, 200);
+    const before = s.factCalls.length;
+    const over = await s.post({ packages: many(1, 'r') });
+    assert.equal(over.status, 429);
+    assert.equal(await over.text(), '{"error":"too many new packages, try again later"}');
+    assert.equal(s.factCalls.length, before, 'no lookup after the refusal');
+    // The first 3,000 age out of the window.
+    t += 5 * 60_000;
+    assert.equal((await s.post({ packages: many(3000, 'z') })).status, 200);
+  });
+});
+
+test('R28a: cached packages are not charged, and each client has its own budget', async () => {
+  const cached = new Set(many(5000).map((p) => `${p.name}@${p.version}`));
+  await withServer({ hasCached: cached }, async (s) => {
+    for (let i = 0; i < 3; i++) assert.equal((await s.post({ packages: many(5000) })).status, 200);
+    assert.equal((await s.post({ packages: many(5000, 'new') })).status, 200); // charged 5,000, exactly the budget
+    assert.equal((await s.post({ packages: many(1, 'more') })).status, 429);
+    assert.equal((await s.post({ packages: many(1, 'more') }, { 'x-forwarded-for': '8.8.8.8' })).status, 200);
+  });
+});
+
+test('R28b: at most 8 report requests run at once; the 9th gets 503 with retry-after', async () => {
+  await withServer({ blockNames: new Set(['p0']) }, async (s) => {
+    const running = Array.from({ length: 8 }, (_, i) => s.post({ packages: many(1) }, { 'x-forwarded-for': `1.1.1.${i}` }));
+    await until(() => s.factCalls.length === 8);
+    const ninth = await s.post({ packages: many(1) }, { 'x-forwarded-for': '1.1.1.9' });
+    assert.equal(ninth.status, 503);
+    assert.equal(ninth.headers.get('retry-after'), '5');
+    assert.equal(await ninth.text(), '{"error":"server busy, try again shortly"}');
+    s.release();
+    for (const r of await Promise.all(running)) assert.equal(r.status, 200);
+    assert.equal((await s.post({ packages: many(1) }, { 'x-forwarded-for': '1.1.1.10' })).status, 200);
+  });
+});
+
+test('R28c: a client that disconnects stops further lookups and frees its slot', async () => {
+  await withServer({ blockNames: new Set(many(40).map((p) => p.name)) }, async (s) => {
+    const ac = new AbortController();
+    const gone = fetch(`${s.url}/api/report`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ packages: many(40) }), signal: ac.signal,
+    }).catch(() => 'aborted');
+    await until(() => s.factCalls.length === 16);
+    ac.abort();
+    assert.equal(await gone, 'aborted');
+    await new Promise((r) => setTimeout(r, 50)); // let the server see the closed socket
+    s.release();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(s.factCalls.length, 16, 'the 24 packages not yet started were never looked up');
+  });
+});
+
+test('R28c: the deadline ends the request with unstarted and unfinished packages counted as failed', async () => {
+  await withServer({ deadlineMs: 80, blockNames: new Set(many(40).map((p) => p.name)) }, async (s) => {
+    const started = Date.now();
+    const res = await s.post({ packages: many(40) });
+    assert.ok(Date.now() - started < 3000);
+    assert.equal(res.status, 200);
+    const report = (await res.json()) as Report;
+    assert.equal(report.totals.failed, 40);
+    assert.equal(report.totals.packages, 0);
+    assert.ok(s.factCalls.length <= 16);
+    s.release();
+  });
+});
+
+test('R28c: packages looked up before the deadline are kept', async () => {
+  await withServer({ deadlineMs: 80, blockCollabNames: new Set(['slow']) }, async (s) => {
+    const res = await s.post({ packages: [PKGS[0], { name: 'slow', version: '1.0.0', hasInstallScript: false }] });
+    const report = (await res.json()) as Report;
+    assert.equal(report.totals.packages, 1);
+    assert.equal(report.totals.failed, 1);
+    s.release();
+  });
+});
+
+test('R29: IPv6 clients are keyed on the /64 and IPv4-mapped addresses on the IPv4 address', async () => {
+  assert.equal(ipKey('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), ipKey('2001:DB8:1:2::1'));
+  assert.equal(ipKey('2001:db8:1:2::1'), ipKey('2001:db8:1:2:ffff:ffff:ffff:ffff'));
+  assert.notEqual(ipKey('2001:db8:1:2::1'), ipKey('2001:db8:1:3::1'));
+  assert.notEqual(ipKey('2001:db8:1:2::1'), ipKey('2001:db8:2:2::1'));
+  assert.equal(ipKey('::ffff:1.2.3.4'), '1.2.3.4');
+  assert.equal(ipKey('::ffff:102:304'), '1.2.3.4');
+  assert.equal(ipKey('1.2.3.4'), '1.2.3.4');
+  assert.equal(ipKey('::1'), ipKey('0:0:0:0:1::5'));
+  assert.equal(ipKey('unknown'), 'unknown');
+  await withServer({}, async (s) => {
+    for (let i = 0; i < 10; i++) {
+      assert.equal((await s.post({ packages: [] }, { 'x-forwarded-for': `2001:db8:1:2::${i + 1}` })).status, 200);
+    }
+    assert.equal((await s.post({ packages: [] }, { 'x-forwarded-for': '2001:db8:1:2:dead:beef::1' })).status, 429);
+    assert.equal((await s.post({ packages: [] }, { 'x-forwarded-for': '2001:db8:1:3::1' })).status, 200);
+  });
+});
+
+test('R29: the lookup budget is shared across a /64 too', async () => {
+  await withServer({}, async (s) => {
+    assert.equal((await s.post({ packages: many(5000) }, { 'x-forwarded-for': '2001:db8:1:2::1' })).status, 200);
+    assert.equal((await s.post({ packages: many(1, 'n') }, { 'x-forwarded-for': '2001:db8:1:2::2' })).status, 429);
+  });
+});
+
+test('R30: a store that never answers gives history unavailable (POST) and 503 (trend) within the timeout', async () => {
+  await withServer({ hang: true, storeTimeoutMs: 50 }, async (s) => {
+    const started = Date.now();
+    const res = await s.post({ packages: PKGS });
+    assert.equal(res.status, 200);
+    assert.deepEqual(((await res.json()) as Report).history, { status: 'unavailable' });
+    assert.deepEqual(s.enqueued, []);
+    const trend = await fetch(`${s.url}/api/trend`);
+    assert.equal(trend.status, 503);
+    assert.equal(await trend.text(), '{"error":"trend unavailable"}');
+    assert.ok(Date.now() - started < 3000);
+  });
+});
+
+test('R30: concurrent trend callers share one query and a failure is remembered for 10 s', async () => {
+  let t = 1_000_000;
+  await withServer({ now: () => t, trendThrows: true }, async (s) => {
+    const codes = await Promise.all([1, 2, 3].map(async () => (await fetch(`${s.url}/api/trend`)).status));
+    assert.deepEqual(codes, [503, 503, 503]);
+    assert.equal(s.trendCalls(), 1);
+    t += 9_999;
+    assert.equal((await fetch(`${s.url}/api/trend`)).status, 503);
+    assert.equal(s.trendCalls(), 1, 'remembered failure: no query');
+    t += 1;
+    assert.equal((await fetch(`${s.url}/api/trend`)).status, 503);
+    assert.equal(s.trendCalls(), 2);
+  });
+});
+
+test('R32: when no package made it into the report, history is unavailable, not ready', async () => {
+  for (const o of [{ failed: new Set(['a', 'b', '@s/c']) }, { notFound: new Set(['a', 'b', '@s/c']) }]) {
+    await withServer(o, async (s) => {
+      const report = (await (await s.post({ packages: PKGS })).json()) as Report;
+      assert.equal(report.totals.packages, 0);
+      assert.deepEqual(report.history, { status: 'unavailable' });
+      assert.deepEqual(s.enqueued, []);
+    });
+  }
 });

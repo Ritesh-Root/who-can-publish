@@ -120,3 +120,70 @@ test('a slot is released when the inner call throws', async () => {
   await assert.rejects(f.version('b', '1.0.0'));
   assert.equal(n, 2);
 });
+
+test('R28a: has() is true only for a cached version fact', async () => {
+  const f = cachedFacts({
+    version: async (n, v) => (n === 'gone' ? 'not-found' : n === 'bad' ? 'failed' : vf(n, v)),
+    collaborators: async () => ['x'],
+  });
+  assert.equal(f.has('p', '1.0.0'), false);
+  await f.version('p', '1.0.0');
+  await f.version('gone', '1.0.0');
+  await f.version('bad', '1.0.0');
+  await f.collaborators('q');
+  assert.equal(f.has('p', '1.0.0'), true);
+  assert.equal(f.has('p', '1.0.1'), false);
+  assert.equal(f.has('gone', '1.0.0'), false);
+  assert.equal(f.has('bad', '1.0.0'), false);
+  assert.equal(f.has('q', '1.0.0'), false);
+});
+
+test('R28d: not-found entries live in their own bounded cache and never evict facts', async () => {
+  let n = 0;
+  const f = cachedFacts(
+    { version: async (name, v) => (name.startsWith('gone') ? (n++, 'not-found') : (n++, vf(name, v))), collaborators: async () => (n++, 'not-found') },
+    { maxEntries: 2, maxNotFound: 3 },
+  );
+  await f.version('a', '1.0.0');
+  await f.version('b', '1.0.0');
+  for (let i = 0; i < 10; i++) await f.version(`gone${i}`, '1.0.0');
+  await f.collaborators('c0');
+  assert.equal(n, 13);
+  await f.version('a', '1.0.0');
+  await f.version('b', '1.0.0');
+  assert.equal(n, 13, 'real facts survived the junk');
+  // Only the newest 3 not-found entries are kept: gone9, gone8 and c0 here.
+  await f.version('gone9', '1.0.0');
+  await f.collaborators('c0');
+  assert.equal(n, 13);
+  await f.version('gone0', '1.0.0');
+  assert.equal(n, 14);
+});
+
+test('R28e: concurrent identical lookups share one inner call; a failure is not remembered', async () => {
+  let calls = 0;
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  let fail = true;
+  const f = cachedFacts({
+    version: async (name, v) => {
+      calls++;
+      await gate;
+      if (fail) throw new Error('x');
+      return vf(name, v);
+    },
+    collaborators: async () => (calls++, await gate, ['x']),
+  });
+  const first = [f.version('p', '1.0.0'), f.version('p', '1.0.0'), f.version('p', '1.0.0')].map((p) => p.then(() => 'ok', () => 'rejected'));
+  const other = f.version('q', '1.0.0').then(() => 'ok', () => 'rejected');
+  const collabs = [f.collaborators('p'), f.collaborators('p')];
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 3, 'one per distinct key: p version, q version, p collaborators');
+  open();
+  assert.deepEqual(await Promise.all(first), ['rejected', 'rejected', 'rejected']);
+  assert.equal(await other, 'rejected');
+  assert.deepEqual(await Promise.all(collabs), [['x'], ['x']]);
+  fail = false;
+  assert.deepEqual(await f.version('p', '1.0.0'), vf('p', '1.0.0'));
+  assert.equal(calls, 4);
+});

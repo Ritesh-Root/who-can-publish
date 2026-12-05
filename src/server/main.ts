@@ -40,7 +40,7 @@ const databaseUrl = process.env.DATABASE_URL;
 const allowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map((h) => h.trim()).filter((h) => h !== '');
 if (!databaseUrl || allowedHosts.length === 0) die('DATABASE_URL and ALLOWED_HOSTS are required');
 const port = intFromEnv('PORT', 3000, 1, 65535);
-const concurrency = intFromEnv('BACKFILL_CONCURRENCY', 1, 1, 8);
+const concurrency = intFromEnv('BACKFILL_CONCURRENCY', 1, 1, 4);
 
 const { root, version } = await projectInfo();
 const userAgent = `who-can-publish/${version} (+https://github.com/OWNER/who-can-publish)`;
@@ -52,9 +52,9 @@ try {
   die('DATABASE_URL is not usable'); // the store's own message is safe, but keep one fixed line here
 }
 
-// Backfill's own requests run at `concurrency`; with the cache's 15 that stays within 16 registry requests.
+// At most 16 registry requests at once, server-wide: backfill gets `concurrency`, the report path gets the rest.
 const backfill = createBackfill({ store, userAgent, concurrency });
-const facts = cachedFacts(registryFacts({ userAgent }));
+const facts = cachedFacts(registryFacts({ userAgent }), { concurrency: 16 - concurrency });
 
 const server = createServer(createHandler({ store, backfill, facts, allowedHosts, staticRoot: root }));
 server.headersTimeout = 10_000;
@@ -65,7 +65,7 @@ server.listen(port, '127.0.0.1', () => {
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
-    server.close(() => void store.close().finally(() => process.exit(0)));
+    server.close(() => void store.close().catch(() => {}).finally(() => process.exit(0)));
     server.closeAllConnections();
   });
 }

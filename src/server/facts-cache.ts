@@ -6,16 +6,31 @@ const NOT_FOUND_TTL = HOUR;
 
 type Entry = { value: unknown; expires: number };
 
+/** Evicts oldest-first: Map keeps insertion order. */
+function put(map: Map<string, Entry>, key: string, entry: Entry, max: number): void {
+  map.delete(key);
+  map.set(key, entry);
+  while (map.size > max) map.delete(map.keys().next().value as string);
+}
+
 /**
  * In-memory cache plus one shared in-flight limit around a Facts client.
- * Version facts never expire, collaborators last 24 h, 'not-found' 1 h, 'failed' is never kept.
+ * Version facts never expire, collaborators last 24 h, 'failed' is never kept.
+ * 'not-found' lasts 1 h in a separate, smaller cache so junk names cannot push real facts out.
+ * Identical lookups running at the same time share one call.
  */
-export function cachedFacts(inner: Facts, opts: { now?: () => number; maxEntries?: number; concurrency?: number } = {}): Facts {
+export function cachedFacts(
+  inner: Facts,
+  opts: { now?: () => number; maxEntries?: number; maxNotFound?: number; concurrency?: number } = {},
+): Facts & { has(name: string, version: string): boolean } {
   const now = opts.now ?? Date.now;
   const maxEntries = opts.maxEntries ?? 50_000;
+  const maxNotFound = opts.maxNotFound ?? 10_000;
   const limit = Math.max(1, Math.floor(opts.concurrency ?? 15));
 
-  const cache = new Map<string, Entry>(); // insertion order = age, oldest first
+  const cache = new Map<string, Entry>();
+  const missing = new Map<string, Entry>();
+  const inflight = new Map<string, Promise<unknown>>();
   let active = 0;
   const waiting: (() => void)[] = [];
 
@@ -32,24 +47,36 @@ export function cachedFacts(inner: Facts, opts: { now?: () => number; maxEntries
     }
   }
 
-  async function cached<T extends string | object>(key: string, ttl: number, load: () => Promise<T>): Promise<T> {
-    const hit = cache.get(key);
-    if (hit) {
-      if (hit.expires > now()) return hit.value as T;
-      cache.delete(key);
+  function fresh(map: Map<string, Entry>, key: string): Entry | undefined {
+    const hit = map.get(key);
+    if (hit && hit.expires <= now()) {
+      map.delete(key);
+      return undefined;
     }
-    const value = await slot(load);
-    if (value !== 'failed') {
-      const life = value === 'not-found' ? NOT_FOUND_TTL : ttl;
-      cache.delete(key);
-      cache.set(key, { value, expires: now() + life });
-      while (cache.size > maxEntries) cache.delete(cache.keys().next().value as string);
-    }
-    return value;
+    return hit;
   }
 
+  async function cached<T extends string | object>(key: string, ttl: number, load: () => Promise<T>): Promise<T> {
+    const hit = fresh(cache, key) ?? fresh(missing, key);
+    if (hit) return hit.value as T;
+    const running = inflight.get(key);
+    if (running) return running as Promise<T>;
+    const p = slot(load)
+      .then((value) => {
+        if (value === 'not-found') put(missing, key, { value, expires: now() + NOT_FOUND_TTL }, maxNotFound);
+        else if (value !== 'failed') put(cache, key, { value, expires: now() + ttl }, maxEntries);
+        return value;
+      })
+      .finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+
+  const versionKey = (name: string, version: string) => `v\0${name}\0${version}`;
+
   return {
-    version: (name, version) => cached(`v\0${name}\0${version}`, Infinity, () => inner.version(name, version)),
+    version: (name, version) => cached(versionKey(name, version), Infinity, () => inner.version(name, version)),
     collaborators: (name) => cached(`c\0${name}`, COLLAB_TTL, () => inner.collaborators(name)),
+    has: (name, version) => fresh(cache, versionKey(name, version)) !== undefined,
   };
 }

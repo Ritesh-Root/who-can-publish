@@ -3,7 +3,8 @@
 CREATE TABLE IF NOT EXISTS packages (
   name        text PRIMARY KEY,
   history_at  timestamptz,
-  unavailable boolean NOT NULL DEFAULT false
+  unavailable boolean NOT NULL DEFAULT false,
+  unavailable_at timestamptz
 );
 
 -- Publisher account names only. Never store maintainer emails or raw packuments.
