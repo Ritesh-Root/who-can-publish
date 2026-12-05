@@ -24,6 +24,7 @@ export type Deps = {
   now?: () => number;
   deadlineMs?: number; // per report request, default 45 s
   storeTimeoutMs?: number; // per store call, default 5 s
+  trustProxy?: boolean; // honour x-forwarded-for from a loopback peer, default true; false for local dev, where every peer is loopback
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -42,7 +43,7 @@ const DEFAULT_DEADLINE_MS = 45_000;
 const DEFAULT_STORE_TIMEOUT_MS = 5000;
 
 const HEADERS = {
-  'content-security-policy': "default-src 'self'",
+  'content-security-policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
 };
@@ -59,9 +60,9 @@ const TYPES = {
 type Lookup = VersionFacts | 'not-found' | 'failed';
 
 /** nginx on the same machine appends the real client as the last x-forwarded-for hop; any other peer is taken at its word. */
-export function clientIp(socketAddress: string | undefined, forwardedFor: string | undefined): string {
+export function clientIp(socketAddress: string | undefined, forwardedFor: string | undefined, trustProxy = true): string {
   const socket = socketAddress ?? 'unknown';
-  if (socket !== '127.0.0.1' && socket !== '::ffff:127.0.0.1') return socket;
+  if (!trustProxy || (socket !== '127.0.0.1' && socket !== '::ffff:127.0.0.1')) return socket;
   const last = forwardedFor?.split(',').pop()?.trim();
   return last !== undefined && isIP(last) !== 0 ? last : socket;
 }
@@ -193,6 +194,7 @@ function parsePackages(text: string): LockedPackage[] | null {
 
 export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerResponse) => void {
   const { store, backfill, facts, allowedHosts, staticRoot } = deps;
+  const trustProxy = deps.trustProxy ?? true;
   const now = deps.now ?? Date.now;
   const files = staticMap(staticRoot);
 
@@ -308,7 +310,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
   }
 
   async function report(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const client = ipKey(clientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined));
+    const client = ipKey(clientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined, trustProxy));
     if (limited(client)) {
       return fail(res, 429, 'rate limit exceeded', { 'retry-after': '60' });
     }
@@ -334,7 +336,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     if (locked === null) return fail(res, 400, 'invalid request body');
 
     // In-flight slots and the lookup budget share one key (IPv6 /56); the rate limit stays on /64.
-    const budgetKey = ipKey(clientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined), 56);
+    const budgetKey = ipKey(clientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined, trustProxy), 56);
     const mine = perClient.get(budgetKey) ?? 0;
     if (mine >= MAX_REPORTS_PER_CLIENT) return fail(res, 429, 'too many requests in progress');
     if (inFlight >= MAX_REPORTS_IN_FLIGHT) return fail(res, 503, 'server busy, try again shortly', { 'retry-after': '5' });
@@ -416,7 +418,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     }
     const file = files.get(path);
     if (!file) return fail(res, 404, 'not found');
-    if (req.method !== 'GET') return fail(res, 405, 'method not allowed', { allow: 'GET' });
+    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'method not allowed', { allow: 'GET, HEAD' });
     let data: Buffer;
     try {
       data = await readFile(file.file);

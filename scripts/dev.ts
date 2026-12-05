@@ -67,6 +67,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const backfill = createBackfill({ store, userAgent, concurrency: 1 });
   const facts = cachedFacts(registryFacts({ userAgent }));
   const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
-  const server = createServer(createHandler({ store, backfill, facts, allowedHosts, staticRoot: root }));
+  const server = createServer(createHandler({ store, backfill, facts, allowedHosts, staticRoot: root, trustProxy: false }));
   server.listen(port, '127.0.0.1', () => process.stdout.write(`who-can-publish dev server: http://127.0.0.1:${port}/\n`));
 }

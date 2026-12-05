@@ -45,6 +45,7 @@ type Opts = {
   hang?: boolean; // every store promise never settles
   deadlineMs?: number;
   storeTimeoutMs?: number;
+  trustProxy?: boolean;
 };
 
 async function start(o: Opts = {}) {
@@ -104,7 +105,7 @@ async function start(o: Opts = {}) {
   const backfill: Backfill = { enqueue: (names) => void enqueued.push([...names]), inFlight: () => 0, idle: async () => {} };
   const allowedHosts: string[] = [];
   const server = http.createServer(
-    createHandler({ store, backfill, facts, allowedHosts, staticRoot: o.staticRoot ?? '/nonexistent-static-root', now: o.now, deadlineMs: o.deadlineMs, storeTimeoutMs: o.storeTimeoutMs }),
+    createHandler({ store, backfill, facts, allowedHosts, staticRoot: o.staticRoot ?? '/nonexistent-static-root', now: o.now, deadlineMs: o.deadlineMs, storeTimeoutMs: o.storeTimeoutMs, trustProxy: o.trustProxy }),
   );
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address() as AddressInfo;
@@ -415,6 +416,22 @@ test('clientIp: x-forwarded-for last hop only for a loopback socket, else the so
   assert.equal(clientIp(undefined, '5.6.7.8'), 'unknown');
 });
 
+test('rate limit ignores x-forwarded-for when trustProxy is false', async () => {
+  await withServer({ trustProxy: false }, async (s) => {
+    for (let i = 0; i < 10; i++) {
+      const r = await s.post({ packages: [] }, { 'x-forwarded-for': `1.1.1.${i}` });
+      assert.equal(r.status, 200);
+    }
+    assert.equal((await s.post({ packages: [] }, { 'x-forwarded-for': '8.8.8.8' })).status, 429);
+  });
+});
+
+test('clientIp: trustProxy false always returns the socket address', () => {
+  assert.equal(clientIp('127.0.0.1', '5.6.7.8', false), '127.0.0.1');
+  assert.equal(clientIp('127.0.0.1', '5.6.7.8', true), '5.6.7.8');
+  assert.equal(clientIp('127.0.0.1', '5.6.7.8'), '5.6.7.8');
+});
+
 function staticFixture() {
   const root = mkdtempSync(join(tmpdir(), 'wcp-static-'));
   for (const d of ['web', 'web/fonts', 'web/img', 'dist/web', 'dist/src/core']) mkdirSync(join(root, d), { recursive: true });
@@ -514,6 +531,28 @@ test('a mapped static file that is missing on disk gets 404', async () => {
   });
 });
 
+test('HEAD on a static route matches GET (status, headers) with no body; other methods stay 405', async () => {
+  const root = staticFixture();
+  try {
+    await withServer({ staticRoot: root }, async (s) => {
+      const headers = { host: `127.0.0.1:${s.port}` };
+      for (const path of ['/', '/style.css', '/web/app.js', '/fonts/body.woff2']) {
+        const get = await raw(s.port, { path, headers });
+        const head = await raw(s.port, { method: 'HEAD', path, headers });
+        assert.equal(head.status, 200, path);
+        assert.equal(head.body, '', path);
+        assert.deepEqual(head.headers, get.headers, path);
+        assert.equal(head.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+      }
+      assert.equal((await raw(s.port, { method: 'HEAD', path: '/nope', headers })).status, 404);
+      assert.equal((await raw(s.port, { method: 'HEAD', path: '/api/report', headers })).status, 405);
+      assert.equal((await raw(s.port, { method: 'POST', path: '/style.css', headers, chunks: ['{}'] })).status, 405);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('security headers are set on every response', async () => {
   const root = staticFixture();
   try {
@@ -528,7 +567,7 @@ test('security headers are set on every response', async () => {
       ];
       assert.deepEqual(responses.map((r) => r.status), [200, 404, 200, 421, 415]);
       for (const r of responses) {
-        assert.equal(r.headers['content-security-policy'], "default-src 'self'");
+        assert.equal(r.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
         assert.equal(r.headers['x-content-type-options'], 'nosniff');
         assert.equal(r.headers['referrer-policy'], 'no-referrer');
       }
