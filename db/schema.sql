@@ -3,8 +3,12 @@
 CREATE TABLE IF NOT EXISTS packages (
   name        text PRIMARY KEY,
   history_at  timestamptz,
-  unavailable boolean NOT NULL DEFAULT false
+  unavailable boolean NOT NULL DEFAULT false,
+  unavailable_at timestamptz
 );
+
+-- Databases built from the first schema lack this column; keeps the file safe to re-run.
+ALTER TABLE packages ADD COLUMN IF NOT EXISTS unavailable_at timestamptz;
 
 -- Publisher account names only. Never store maintainer emails or raw packuments.
 CREATE TABLE IF NOT EXISTS publishes (

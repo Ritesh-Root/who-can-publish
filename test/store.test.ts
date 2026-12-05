@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import type pg from 'pg';
 import { createPgStore } from '../src/server/store.ts';
 import type { PublishRow } from '../src/core/types.ts';
+import { readFileSync } from 'node:fs';
 
 const URL_OK = 'postgres://user:pw@secret-host.invalid:5432/db?sslmode=require';
 
@@ -31,10 +32,12 @@ function fake(failOn?: string) {
 
 const row: PublishRow = { name: 'p', version: '1.0.0', publishedAt: '2024-01-01T00:00:00.000Z', publisher: 'a', trusted: false, provenance: false, installScript: false };
 
-test('pool config: max 5 and verified TLS', () => {
+test('pool config: max 5, verified TLS, connect and query timeouts', () => {
   const f = fake();
   createPgStore(URL_OK, f.make);
   assert.equal(f.cfg()?.max, 5);
+  assert.equal(f.cfg()?.connectionTimeoutMillis, 5000);
+  assert.equal(f.cfg()?.query_timeout, 10000);
   assert.deepEqual(f.cfg()?.ssl, { rejectUnauthorized: true });
 });
 
@@ -91,4 +94,42 @@ test('an unparseable URL is rejected without echoing it', () => {
     () => createPgStore('not a url secret-token', f.make),
     (e: Error) => !e.message.includes('secret-token'),
   );
+});
+
+test('unavailable: queries only flagged names and returns them as a set', async () => {
+  const f = fake();
+  const seen: { sql: string; params: unknown[] | undefined }[] = [];
+  (f.pool as unknown as { query: unknown }).query = async (sql: string, params?: unknown[]) => {
+    seen.push({ sql, params });
+    return { rows: [{ name: 'b' }, { name: '@s/c' }] };
+  };
+  const store = createPgStore(URL_OK, f.make);
+  const out = await store.unavailable(['a', 'b', '@s/c']);
+  assert.deepEqual([...out].sort(), ['@s/c', 'b']);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0]!.sql, /name = ANY\(\$1::text\[\]\) AND unavailable AND unavailable_at > now\(\) - interval '24 hours'/);
+  assert.deepEqual(seen[0]!.params, [['a', 'b', '@s/c']]);
+});
+
+test('unavailable: no names means no query', async () => {
+  const f = fake();
+  (f.pool as unknown as { query: unknown }).query = async () => assert.fail('must not query');
+  const store = createPgStore(URL_OK, f.make);
+  assert.equal((await store.unavailable([])).size, 0);
+});
+
+test('markUnavailable stamps unavailable_at', async () => {
+  const f = fake();
+  const seen: string[] = [];
+  (f.pool as unknown as { query: unknown }).query = async (sql: string) => (seen.push(sql), { rows: [] });
+  await createPgStore(URL_OK, f.make).markUnavailable('p');
+  assert.equal(seen.length, 1);
+  assert.match(seen[0]!, /unavailable_at = now\(\)/);
+  assert.match(seen[0]!, /INSERT INTO packages \(name, unavailable, unavailable_at\) VALUES \(\$1, true, now\(\)\)/);
+});
+
+test('schema.sql adds unavailable_at to tables built from the older schema', () => {
+  const sql = readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8');
+  assert.match(sql, /ALTER TABLE packages ADD COLUMN IF NOT EXISTS unavailable_at timestamptz;/);
+  assert.ok(sql.indexOf('CREATE TABLE IF NOT EXISTS packages') < sql.indexOf('ALTER TABLE packages'));
 });

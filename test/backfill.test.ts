@@ -18,6 +18,7 @@ function fakeStore() {
     saveHistory: async (name, rows) => void (calls.push('save'), saved.set(name, rows)),
     markUnavailable: async (name) => void (calls.push('unavailable'), unavailable.push(name)),
     trend: async (): Promise<TrendPoint[]> => (calls.push('trend'), []),
+    unavailable: async () => new Set<string>(),
   };
   return { store, saved, unavailable, calls };
 }

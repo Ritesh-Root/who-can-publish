@@ -7,6 +7,7 @@ export interface Store {
   history(names: string[]): Promise<Map<string, PublishRow[]>>;
   saveHistory(name: string, rows: PublishRow[]): Promise<void>;
   markUnavailable(name: string): Promise<void>;
+  unavailable(names: string[]): Promise<Set<string>>;
   trend(): Promise<TrendPoint[]>;
 }
 
@@ -55,7 +56,7 @@ export function createPgStore(
   makePool: (cfg: pg.PoolConfig) => pg.Pool,
 ): Store & { close(): Promise<void> } {
   assertSafeTls(databaseUrl);
-  const pool = makePool({ connectionString: databaseUrl, max: 5, ssl: { rejectUnauthorized: true } });
+  const pool = makePool({ connectionString: databaseUrl, max: 5, ssl: { rejectUnauthorized: true }, connectionTimeoutMillis: 5000, query_timeout: 10000 });
   // An idle client dying must not crash the process; its details may hold the connection string.
   pool.on('error', noop);
 
@@ -132,10 +133,20 @@ export function createPgStore(
 
     async markUnavailable(name) {
       await pool.query(
-        `INSERT INTO packages (name, unavailable) VALUES ($1, true)
-         ON CONFLICT (name) DO UPDATE SET unavailable = true`,
+        `INSERT INTO packages (name, unavailable, unavailable_at) VALUES ($1, true, now())
+         ON CONFLICT (name) DO UPDATE SET unavailable = true, unavailable_at = now()`,
         [name],
       );
+    },
+
+    async unavailable(names) {
+      if (names.length === 0) return new Set();
+      // Flagged names are retried after a day, so one oversized or flaky packument does not hide history forever.
+      const { rows } = await pool.query<{ name: string }>(
+        "SELECT name FROM packages WHERE name = ANY($1::text[]) AND unavailable AND unavailable_at > now() - interval '24 hours'",
+        [names],
+      );
+      return new Set(rows.map((r) => r.name));
     },
 
     async trend() {

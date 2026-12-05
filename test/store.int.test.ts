@@ -41,6 +41,9 @@ test('store round-trips history and serves the weekly trend', { skip: !url }, as
     assert.deepEqual((await scoped.history(['demo', 'other'])).get('demo'), rows);
     await scoped.markUnavailable('other');
     assert.equal((await scoped.history(['other'])).size, 0);
+    assert.deepEqual([...(await scoped.unavailable(['demo', 'other']))], ['other']);
+    await admin.query("UPDATE packages SET unavailable_at = now() - interval '25 hours' WHERE name = 'other'");
+    assert.equal((await scoped.unavailable(['other'])).size, 0, 'flag older than 24 h is ignored');
     await admin.query(`CALL refresh_continuous_aggregate('trusted_weekly', NULL, NULL)`);
     const trend = await scoped.trend();
     assert.equal(trend.length, 1);
