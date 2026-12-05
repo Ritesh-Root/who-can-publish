@@ -1,7 +1,7 @@
 import type { LockedPackage, ParsedLockfile } from './types.ts';
 import { isValidName, isValidVersion } from './validate.ts';
 
-const REGISTRY_PREFIX = 'https://registry.npmjs.org/';
+const REGISTRY_ORIGIN = 'https://registry.npmjs.org';
 const NM = 'node_modules/';
 
 export class LockfileError extends Error {
@@ -13,6 +13,19 @@ export class LockfileError extends Error {
 
 type Json = Record<string, unknown>;
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+// The tarball URL is what npm installs, so it, not the entry's name/version fields, is the identity.
+function identityFromTarball(url: URL): { name: string; version: string } | null {
+  const sep = url.pathname.indexOf('/-/');
+  if (sep < 1) return null;
+  const name = url.pathname.slice(1, sep).replace(/%2f/i, '/');
+  const file = url.pathname.slice(sep + 3);
+  if (!isValidName(name)) return null;
+  const base = name.slice(name.lastIndexOf('/') + 1);
+  if (!file.startsWith(`${base}-`) || !file.endsWith('.tgz')) return null;
+  const version = file.slice(base.length + 1, -4);
+  return isValidVersion(version) ? { name, version } : null;
+}
 
 export function parseLockfile(text: string): ParsedLockfile {
   let root: unknown;
@@ -30,6 +43,7 @@ export function parseLockfile(text: string): ParsedLockfile {
   const packages: LockedPackage[] = [];
   const seen = new Set<string>();
   const skipped = { nonRegistry: 0, bundled: 0, invalid: 0 };
+  let mismatched = 0;
 
   for (const [path, entry] of Object.entries(root.packages)) {
     // workspace sources and the root entry live outside node_modules and are not installed packages
@@ -42,14 +56,36 @@ export function parseLockfile(text: string): ParsedLockfile {
       skipped.bundled++;
       continue;
     }
-    // a missing `resolved` is a registry dep (npm omits it when omit-lockfile-registry-resolved is set)
-    const resolved = entry.resolved;
-    if (entry.link === true || (resolved !== undefined && !(typeof resolved === 'string' && resolved.startsWith(REGISTRY_PREFIX)))) {
+    if (entry.link === true) {
       skipped.nonRegistry++;
       continue;
     }
-    const name = typeof entry.name === 'string' ? entry.name : path.slice(path.lastIndexOf(NM) + NM.length);
-    const version = entry.version;
+    const claimedName = typeof entry.name === 'string' ? entry.name : path.slice(path.lastIndexOf(NM) + NM.length);
+    const claimedVersion = entry.version;
+    let name = claimedName;
+    let version = claimedVersion;
+    // a missing `resolved` keeps the claimed identity (npm omits it when omit-lockfile-registry-resolved is set)
+    if (entry.resolved !== undefined) {
+      let url: URL;
+      try {
+        if (typeof entry.resolved !== 'string') throw new TypeError('resolved is not a string');
+        url = new URL(entry.resolved);
+      } catch {
+        skipped.invalid++;
+        continue;
+      }
+      if (url.origin !== REGISTRY_ORIGIN) {
+        skipped.nonRegistry++;
+        continue;
+      }
+      const id = identityFromTarball(url);
+      if (id === null) {
+        skipped.invalid++;
+        continue;
+      }
+      if (id.name !== claimedName || id.version !== claimedVersion) mismatched++;
+      ({ name, version } = id);
+    }
     if (!isValidName(name) || typeof version !== 'string' || !isValidVersion(version)) {
       skipped.invalid++;
       continue;
@@ -59,5 +95,5 @@ export function parseLockfile(text: string): ParsedLockfile {
     seen.add(key);
     packages.push({ name, version, hasInstallScript: entry.hasInstallScript === true });
   }
-  return { packages, skipped };
+  return { packages, skipped, mismatched };
 }

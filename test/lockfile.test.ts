@@ -13,6 +13,7 @@ test('basic v3 lists registry packages with no skips', () => {
     { name: 'scheduler', version: '0.28.0', hasInstallScript: false },
   ]);
   assert.deepEqual(parsed.skipped, { nonRegistry: 0, bundled: 0, invalid: 0 });
+  assert.equal(parsed.mismatched, 0);
 });
 
 test('monorepo: alias, skips, install script and duplicate handling', () => {
@@ -24,6 +25,7 @@ test('monorepo: alias, skips, install script and duplicate handling', () => {
     { name: 'shared-dep', version: '1.0.0', hasInstallScript: false },
   ]);
   assert.deepEqual(parsed.skipped, { nonRegistry: 3, bundled: 1, invalid: 0 });
+  assert.equal(parsed.mismatched, 0);
 });
 
 test('entries with a bad name or version count as invalid', () => {
@@ -33,8 +35,8 @@ test('entries with a bad name or version count as invalid', () => {
       '': {},
       'node_modules/ok': { version: '1.0.0', resolved: 'https://registry.npmjs.org/ok/-/ok-1.0.0.tgz' },
       'node_modules/evil': { name: '../evil', version: '1.0.0', resolved: 'https://registry.npmjs.org/x' },
-      'node_modules/badver': { version: '^1.0.0', resolved: 'https://registry.npmjs.org/badver/-/badver-1.0.0.tgz' },
-      'node_modules/novers': { resolved: 'https://registry.npmjs.org/novers/-/novers-1.0.0.tgz' },
+      'node_modules/badver': { version: '^1.0.0' },
+      'node_modules/novers': {},
       'node_modules/notobject': null,
     },
   };
@@ -82,4 +84,63 @@ test('lockfile with only the root entry has no packages', () => {
   const parsed = parseLockfile('{"lockfileVersion":3,"packages":{"":{}}}');
   assert.deepEqual(parsed.packages, []);
   assert.deepEqual(parsed.skipped, { nonRegistry: 0, bundled: 0, invalid: 0 });
+});
+
+const REG = 'https://registry.npmjs.org';
+const parseOne = (path: string, entry: Record<string, unknown>) =>
+  parseLockfile(JSON.stringify({ lockfileVersion: 3, packages: { '': {}, [path]: entry } }));
+
+test('resolved tarball decides identity; a different claimed name is a mismatch', () => {
+  const parsed = parseOne('node_modules/react', { name: 'react', version: '19.0.0', resolved: `${REG}/evil-pkg/-/evil-pkg-1.0.0.tgz` });
+  assert.deepEqual(parsed.packages, [{ name: 'evil-pkg', version: '1.0.0', hasInstallScript: false }]);
+  assert.equal(parsed.mismatched, 1);
+});
+
+test('a different claimed version is a mismatch', () => {
+  const parsed = parseOne('node_modules/react', { version: '19.0.0', resolved: `${REG}/react/-/react-18.0.0.tgz` });
+  assert.deepEqual(parsed.packages, [{ name: 'react', version: '18.0.0', hasInstallScript: false }]);
+  assert.equal(parsed.mismatched, 1);
+});
+
+test('npm: alias whose name matches the tarball is not a mismatch', () => {
+  const parsed = parseOne('node_modules/foo', { name: 'real-pkg', version: '2.0.0', resolved: `${REG}/real-pkg/-/real-pkg-2.0.0.tgz` });
+  assert.deepEqual(parsed.packages, [{ name: 'real-pkg', version: '2.0.0', hasInstallScript: false }]);
+  assert.equal(parsed.mismatched, 0);
+});
+
+test('lookalike registry host counts as nonRegistry', () => {
+  for (const host of ['https://registry.npmjs.org.evil.com', 'http://registry.npmjs.org', 'https://registry.npmjs.org:8443']) {
+    const parsed = parseOne('node_modules/x', { version: '1.0.0', resolved: `${host}/x/-/x-1.0.0.tgz` });
+    assert.deepEqual(parsed.packages, [], host);
+    assert.deepEqual(parsed.skipped, { nonRegistry: 1, bundled: 0, invalid: 0 }, host);
+  }
+});
+
+test('tarball basename that differs from the name is invalid', () => {
+  const parsed = parseOne('node_modules/x', { version: '1.0.0', resolved: `${REG}/x/-/y-1.0.0.tgz` });
+  assert.deepEqual(parsed.packages, []);
+  assert.deepEqual(parsed.skipped, { nonRegistry: 0, bundled: 0, invalid: 1 });
+});
+
+test('malformed resolved URLs and tarball paths are invalid', () => {
+  for (const resolved of ['not a url', 12, `${REG}/x/-/x-1.0.0.zip`, `${REG}/x/x-1.0.0.tgz`, `${REG}/x/-/x-^1.0.0.tgz`, `${REG}/X/-/X-1.0.0.tgz`, `${REG}/x/-/a/x-1.0.0.tgz`, `${REG}/@a/b/c/-/c-1.0.0.tgz`]) {
+    const parsed = parseOne('node_modules/x', { version: '1.0.0', resolved });
+    assert.deepEqual(parsed.packages, [], String(resolved));
+    assert.equal(parsed.skipped.invalid, 1, String(resolved));
+  }
+});
+
+test('scoped tarball URLs parse with a slash or %2f in the first segment', () => {
+  for (const first of ['@babel/core', '@babel%2fcore', '@babel%2Fcore']) {
+    const parsed = parseOne('node_modules/@babel/core', { version: '7.0.0', resolved: `${REG}/${first}/-/core-7.0.0.tgz` });
+    assert.deepEqual(parsed.packages, [{ name: '@babel/core', version: '7.0.0', hasInstallScript: false }], first);
+    assert.equal(parsed.mismatched, 0, first);
+  }
+});
+
+test('mismatched entries still dedupe on the tarball identity', () => {
+  const lock = { lockfileVersion: 3, packages: { '': {}, 'node_modules/a': { name: 'a', version: '1.0.0', resolved: `${REG}/z/-/z-1.0.0.tgz` }, 'node_modules/z': { version: '1.0.0', resolved: `${REG}/z/-/z-1.0.0.tgz` } } };
+  const parsed = parseLockfile(JSON.stringify(lock));
+  assert.deepEqual(parsed.packages, [{ name: 'z', version: '1.0.0', hasInstallScript: false }]);
+  assert.equal(parsed.mismatched, 1);
 });
