@@ -1,0 +1,8 @@
+{
+  "name": "left-padder",
+  "version": "1.0.0",
+  "scripts": { "test": "node test.js" },
+  "_npmUser": { "name": "alice", "email": "maint@example.test" },
+  "maintainers": [{ "name": "alice", "email": "maint@example.test" }],
+  "dist": { "tarball": "https://registry.npmjs.org/left-padder/-/left-padder-1.0.0.tgz" }
+}
