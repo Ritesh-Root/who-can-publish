@@ -133,3 +133,13 @@ test('schema.sql adds unavailable_at to tables built from the older schema', () 
   assert.match(sql, /ALTER TABLE packages ADD COLUMN IF NOT EXISTS unavailable_at timestamptz;/);
   assert.ok(sql.indexOf('CREATE TABLE IF NOT EXISTS packages') < sql.indexOf('ALTER TABLE packages'));
 });
+
+test('refreshTrend: CALLs the aggregate refresh through the pool, outside a transaction', async () => {
+  const f = fake();
+  const sqls: string[] = [];
+  (f.pool as unknown as { query: unknown }).query = async (sql: string) => (sqls.push(sql), { rows: [] });
+  const store = createPgStore(URL_OK, f.make);
+  await store.refreshTrend();
+  assert.deepEqual(sqls, ["CALL refresh_continuous_aggregate('trusted_weekly', NULL, NULL)"]);
+  assert.equal(f.releases.length, 0);
+});

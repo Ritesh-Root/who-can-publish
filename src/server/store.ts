@@ -46,7 +46,10 @@ function assertSafeTls(databaseUrl: string): void {
   }
 }
 
-export function pgStore(databaseUrl: string): Store & { close(): Promise<void> } {
+// refreshTrend is only for the seed script, so it stays off the Store interface that app tests fake.
+export type PgStore = Store & { close(): Promise<void>; refreshTrend(): Promise<void> };
+
+export function pgStore(databaseUrl: string): PgStore {
   return createPgStore(databaseUrl, (cfg) => new pg.Pool(cfg));
 }
 
@@ -54,7 +57,7 @@ export function pgStore(databaseUrl: string): Store & { close(): Promise<void> }
 export function createPgStore(
   databaseUrl: string,
   makePool: (cfg: pg.PoolConfig) => pg.Pool,
-): Store & { close(): Promise<void> } {
+): PgStore {
   assertSafeTls(databaseUrl);
   const pool = makePool({ connectionString: databaseUrl, max: 5, ssl: { rejectUnauthorized: true }, connectionTimeoutMillis: 5000, query_timeout: 10000 });
   // An idle client dying must not crash the process; its details may hold the connection string.
@@ -154,6 +157,11 @@ export function createPgStore(
         'SELECT week, total, trusted FROM trusted_weekly ORDER BY week',
       );
       return rows.map((r) => ({ week: r.week.toISOString(), total: Number(r.total), trusted: Number(r.trusted) }));
+    },
+
+    // A CALL cannot run inside a transaction, so this goes through the pool, not a BEGIN block.
+    async refreshTrend() {
+      await pool.query("CALL refresh_continuous_aggregate('trusted_weekly', NULL, NULL)");
     },
 
     close: () => pool.end(),
