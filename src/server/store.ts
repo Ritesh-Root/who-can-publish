@@ -7,6 +7,7 @@ export interface Store {
   history(names: string[]): Promise<Map<string, PublishRow[]>>;
   saveHistory(name: string, rows: PublishRow[]): Promise<void>;
   markUnavailable(name: string): Promise<void>;
+  unavailable(names: string[]): Promise<Set<string>>;
   trend(): Promise<TrendPoint[]>;
 }
 
@@ -136,6 +137,15 @@ export function createPgStore(
          ON CONFLICT (name) DO UPDATE SET unavailable = true`,
         [name],
       );
+    },
+
+    async unavailable(names) {
+      if (names.length === 0) return new Set();
+      const { rows } = await pool.query<{ name: string }>(
+        'SELECT name FROM packages WHERE name = ANY($1::text[]) AND unavailable',
+        [names],
+      );
+      return new Set(rows.map((r) => r.name));
     },
 
     async trend() {

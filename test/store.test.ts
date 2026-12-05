@@ -92,3 +92,25 @@ test('an unparseable URL is rejected without echoing it', () => {
     (e: Error) => !e.message.includes('secret-token'),
   );
 });
+
+test('unavailable: queries only flagged names and returns them as a set', async () => {
+  const f = fake();
+  const seen: { sql: string; params: unknown[] | undefined }[] = [];
+  (f.pool as unknown as { query: unknown }).query = async (sql: string, params?: unknown[]) => {
+    seen.push({ sql, params });
+    return { rows: [{ name: 'b' }, { name: '@s/c' }] };
+  };
+  const store = createPgStore(URL_OK, f.make);
+  const out = await store.unavailable(['a', 'b', '@s/c']);
+  assert.deepEqual([...out].sort(), ['@s/c', 'b']);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0]!.sql, /name = ANY\(\$1::text\[\]\) AND unavailable/);
+  assert.deepEqual(seen[0]!.params, [['a', 'b', '@s/c']]);
+});
+
+test('unavailable: no names means no query', async () => {
+  const f = fake();
+  (f.pool as unknown as { query: unknown }).query = async () => assert.fail('must not query');
+  const store = createPgStore(URL_OK, f.make);
+  assert.equal((await store.unavailable([])).size, 0);
+});
