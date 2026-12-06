@@ -123,11 +123,16 @@ test('tarball basename that differs from the name is invalid', () => {
 });
 
 test('malformed resolved URLs and tarball paths are invalid', () => {
-  for (const resolved of ['not a url', 12, `${REG}/x/-/x-1.0.0.zip`, `${REG}/x/x-1.0.0.tgz`, `${REG}/x/-/x-^1.0.0.tgz`, `${REG}/X/-/X-1.0.0.tgz`, `${REG}/x/-/a/x-1.0.0.tgz`, `${REG}/@a/b/c/-/c-1.0.0.tgz`]) {
+  for (const resolved of ['not a url', 12, `${REG}/x/-/x-1.0.0.zip`, `${REG}/x/x-1.0.0.tgz`, `${REG}/x/-/x-^1.0.0.tgz`, `${REG}/.x/-/.x-1.0.0.tgz`, `${REG}/x/-/a/x-1.0.0.tgz`, `${REG}/@a/b/c/-/c-1.0.0.tgz`]) {
     const parsed = parseOne('node_modules/x', { version: '1.0.0', resolved });
     assert.deepEqual(parsed.packages, [], String(resolved));
     assert.equal(parsed.skipped.invalid, 1, String(resolved));
   }
+});
+
+test('C-M7: a legacy name with capitals resolves like any other', () => {
+  const parsed = parseOne('node_modules/JSONStream', { version: '1.3.5', resolved: `${REG}/JSONStream/-/JSONStream-1.3.5.tgz` });
+  assert.deepEqual(parsed.packages, [{ name: 'JSONStream', version: '1.3.5', hasInstallScript: false }]);
 });
 
 test('scoped tarball URLs parse with a slash or %2f in the first segment', () => {
