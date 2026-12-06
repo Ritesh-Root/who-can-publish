@@ -178,7 +178,9 @@ test('npmLockfile: pinned argv, no shell, minimal env, temp dir removed', async 
   const calls: { cmd: string; args: string[]; opts: { cwd: string; env: Record<string, string>; shell?: unknown } }[] = [];
   const run = async (cmd: string, args: string[], opts: { cwd: string; env: Record<string, string> }) => {
     calls.push({ cmd, args, opts });
-    assert.equal((await readFile(join(opts.cwd, '.npmrc'), 'utf8')), '');
+    assert.equal((await readFile(join(opts.cwd, 'user.npmrc'), 'utf8')), '');
+    assert.equal((await readFile(join(opts.cwd, 'global.npmrc'), 'utf8')), '');
+    await assert.rejects(access(join(opts.cwd, '.npmrc')), /ENOENT/);
     await writeFile(join(opts.cwd, 'package-lock.json'), '{"lockfileVersion":3}');
     return {};
   };
@@ -190,11 +192,16 @@ test('npmLockfile: pinned argv, no shell, minimal env, temp dir removed', async 
     delete process.env.npm_config_registry;
   }
   const { cmd, args, opts } = calls[0]!;
-  const rc = join(opts.cwd, '.npmrc');
+  const userRc = join(opts.cwd, 'user.npmrc');
+  const globalRc = join(opts.cwd, 'global.npmrc');
+  assert.notEqual(
+    args.find((a) => a.startsWith('--userconfig='))!.slice('--userconfig='.length),
+    args.find((a) => a.startsWith('--globalconfig='))!.slice('--globalconfig='.length),
+  );
   assert.equal(cmd, 'npm');
   assert.deepEqual(args, [
     'i', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund',
-    `--userconfig=${rc}`, `--globalconfig=${rc}`, '--registry=https://registry.npmjs.org/',
+    `--userconfig=${userRc}`, `--globalconfig=${globalRc}`, '--registry=https://registry.npmjs.org/',
     'next', 'react',
   ]);
   assert.ok(opts.cwd.startsWith(join(tmpdir(), 'wcp-seed-')));

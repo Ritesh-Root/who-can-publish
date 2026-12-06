@@ -94,19 +94,22 @@ const REGISTRY = 'https://registry.npmjs.org/';
 /**
  * Resolves the full dependency tree with npm, without installing or running any package script.
  * npm gets an empty config and a minimal env: the operator's ~/.npmrc (scoped registries, tokens) and
- * everything in .env (DATABASE_URL) stay out of it.
+ * everything in .env (DATABASE_URL) stay out of it. The user and global configs are two separate empty
+ * files because npm refuses to load the same file as both, and neither is named .npmrc (the cwd's project config).
  */
 export async function npmLockfile(deps: string[], run: Run = run_): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'wcp-seed-'));
   try {
-    const rc = join(dir, '.npmrc');
-    await writeFile(rc, '');
+    const userRc = join(dir, 'user.npmrc');
+    const globalRc = join(dir, 'global.npmrc');
+    await writeFile(userRc, '');
+    await writeFile(globalRc, '');
     await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'seed-template', version: '1.0.0', private: true }));
     const env: Record<string, string> = { HOME: dir, npm_config_cache: join(dir, 'cache') };
     if (process.env.PATH) env.PATH = process.env.PATH;
     await run(
       'npm',
-      ['i', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund', `--userconfig=${rc}`, `--globalconfig=${rc}`, `--registry=${REGISTRY}`, ...deps],
+      ['i', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund', `--userconfig=${userRc}`, `--globalconfig=${globalRc}`, `--registry=${REGISTRY}`, ...deps],
       { cwd: dir, env, timeout: 300_000, maxBuffer: 10 * 1024 * 1024 },
     );
     return await readFile(join(dir, 'package-lock.json'), 'utf8');
