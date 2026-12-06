@@ -5,10 +5,11 @@ Reads your npm lockfile and tells you how many npm accounts can publish code int
 ```
 npx who-can-publish            # reads ./package-lock.json
 npx who-can-publish path/to/package-lock.json
+npx who-can-publish path/to/project   # a directory reads its package-lock.json
 npx who-can-publish --json     # machine-readable output
 ```
 
-Needs Node 22.14 or later. Supports `package-lock.json` and `npm-shrinkwrap.json`, lockfile version 2 or 3. A version 1 lockfile is rejected: regenerate it with npm 7 or later. pnpm, yarn and bun lockfiles are not supported.
+Needs Node 22.14 or later. Supports `package-lock.json` and, when you give its path explicitly, `npm-shrinkwrap.json`, lockfile version 2 or 3. With no argument, or a directory, only `package-lock.json` is read. A version 1 lockfile is rejected: regenerate it with npm 7 or later. pnpm, yarn and bun lockfiles are not supported.
 
 Exit codes: `0` ok, `2` bad input (missing file, too large, unsupported lockfile), `1` unexpected error.
 
@@ -19,13 +20,15 @@ Exit codes: `0` ok, `2` bad input (missing file, too large, unsupported lockfile
 - **Install scripts.** Packages in your lockfile that declare install scripts, which run on your machine and in your CI at install time.
 - **Top packages by publisher accounts.** Among the packages not published via trusted publishing, the ones with the most accounts able to publish. These are the highest-exposure packages.
 - **Concentration.** Counts only, for example "1 account can publish 29 of your packages". The report never names a ranking of accounts.
-- **Skipped entries.** Dependencies that are not from the npm registry (git, file, link), bundled dependencies, and invalid entries are listed and left out of the counts.
+- **Skipped entries.** Dependencies that are not from the npm registry (git, file, link), bundled dependencies, and invalid entries are counted, not listed, and left out of the account numbers.
 - **Mismatched.** A warning when a lockfile entry's claimed name or version differs from its resolved tarball URL.
-- **Fix list.** Concrete steps matching what the report found:
+- **Entries without `resolved`.** npm omits the tarball URL when `omit-lockfile-registry-resolved` is set. Such entries cannot be checked against a registry URL, so their names are looked up on the public npm registry as written. The command line prints a warning with the count, and the web page shows it next to the privacy note. If one of them is a private package, its name was sent to the public registry.
+- **Fix list.** A fixed list of 5 steps, the same for every report; it is not tailored to what the report found:
   - a release-age cooldown: npm `min-release-age`, pnpm `minimumReleaseAge`, Renovate `minimumReleaseAge`
   - install-script controls: npm `ignore-scripts`, pnpm `allowBuilds`
   - pnpm `trustPolicy: no-downgrade`
-  - asking maintainers of high-exposure packages to adopt trusted publishing
+  - asking the maintainers of packages that do not use trusted publishing to adopt it
+  - reviewing lockfile changes on pull requests, paired with the release-age cooldown
 
 The web report adds two history signals from stored publish history:
 
@@ -64,7 +67,7 @@ Put the settings in `.env`, which is gitignored, and run `chmod 600 .env`. Keep 
 | --- | --- |
 | `DATABASE_URL` | Postgres connection string. TLS is required: `sslmode` must be `require` or `verify-full`. |
 | `ALLOWED_HOSTS` | Comma-separated `Host` header values the server answers to. List the full public hostname, for example `who-can-publish.example.org`. Never use a wildcard. |
-| `PORT` | Port to listen on. |
+| `PORT` | Port to listen on. Default 8787. |
 | `BACKFILL_CONCURRENCY` | Parallel registry requests in the background backfill. Default 1. |
 
 The server binds to 127.0.0.1. Run it behind a reverse proxy that terminates TLS.
@@ -79,7 +82,7 @@ Without this, the per-IP rate limit can be bypassed.
 
 API:
 
-- `POST /api/report` with `{"packages":[{"name","version","hasInstallScript"}]}`. At most 1 MB and 5,000 items, 10 requests per minute per IP.
+- `POST /api/report` with `{"packages":[{"name","version","hasInstallScript"}]}`. At most 1 MB, 5,000 items and 50 distinct versions of any one package, 10 requests per minute per IP.
 - `GET /api/trend`
 
 ## Development

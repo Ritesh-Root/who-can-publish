@@ -545,7 +545,8 @@ test('HEAD on a static route matches GET (status, headers) with no body; other m
         const head = await raw(s.port, { method: 'HEAD', path, headers });
         assert.equal(head.status, 200, path);
         assert.equal(head.body, '', path);
-        assert.deepEqual(head.headers, get.headers, path);
+        // `date` differs when the two requests straddle a second boundary.
+        assert.deepEqual({ ...head.headers, date: undefined }, { ...get.headers, date: undefined }, path);
         assert.equal(head.headers['content-security-policy'], "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
       }
       assert.equal((await raw(s.port, { method: 'HEAD', path: '/nope', headers })).status, 404);
