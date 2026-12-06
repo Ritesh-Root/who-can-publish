@@ -301,7 +301,13 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
   // A package is ready when the store holds rows for its name that include the locked version.
   // Anything else is pending and its name is queued; failure to ask the store means unavailable.
   // The store is read in batches of names and each batch's rows are dropped after its signals are computed.
-  async function historyFor(requested: number, packages: PackageRow[], quotaClient: string): Promise<HistoryState> {
+  // `signal` is the request's abort signal (client gone or deadline): once it fires, no more store calls, no enqueue
+  // and no quota charge, and the answer is 'unavailable'.
+  async function historyFor(requested: number, packages: PackageRow[], quotaClient: string, signal: AbortSignal): Promise<HistoryState> {
+    const stopped = new Promise<'stopped'>((resolve) => {
+      if (signal.aborted) resolve('stopped');
+      else signal.addEventListener('abort', () => resolve('stopped'), { once: true });
+    });
     // Every lookup failed: nothing to judge, so never claim "ready with no signals".
     if (packages.length === 0) return requested > 0 ? { status: 'unavailable' } : { status: 'ready', signals: [] };
     const byName = new Map<string, number[]>(); // name -> indexes into `packages`, in first-seen order
@@ -315,13 +321,17 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     const results = new Array<'skip' | 'pending' | HistorySignal[]>(packages.length);
     for (let from = 0; from < names.length; from += HISTORY_BATCH_NAMES) {
       const batch = names.slice(from, from + HISTORY_BATCH_NAMES);
+      if (signal.aborted) return { status: 'unavailable' };
       let stored: Awaited<ReturnType<Store['history']>>;
       let unavailable: Set<string>;
       try {
-        [stored, unavailable] = await Promise.all([
-          withTimeout(store.history(batch), storeTimeoutMs),
-          withTimeout(store.unavailable(batch), storeTimeoutMs),
+        // Racing the abort frees the request's slots at once instead of after a slow batch; the late store result is dropped.
+        const got = await Promise.race([
+          Promise.all([withTimeout(store.history(batch), storeTimeoutMs), withTimeout(store.unavailable(batch), storeTimeoutMs)]),
+          stopped,
         ]);
+        if (got === 'stopped') return { status: 'unavailable' };
+        [stored, unavailable] = got;
       } catch {
         return { status: 'unavailable' };
       }
@@ -339,6 +349,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
       ready.forEach((i, k) => (results[i] = found[k]!));
     }
 
+    if (signal.aborted) return { status: 'unavailable' };
     const pendingNames = new Set<string>();
     packages.forEach((p, i) => results[i] === 'pending' && pendingNames.add(p.name));
     const { enqueue, unavailableNames } = planBackfill([...pendingNames], quotaClient);
@@ -471,7 +482,8 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
       // The page only sends packages, so lockfile-level counts are zero here; it overlays its own.
       const parsed = { packages: locked, skipped: { nonRegistry: 0, bundled: 0, invalid: 0 }, mismatched: 0, unresolved: 0 };
       const base = buildReport({ parsed, versions, collaborators, history: { status: 'unavailable' } });
-      const history = await historyFor(locked.length, base.packages, key48); // base.packages holds only names the registry found, so 404s are never charged
+      const history = await historyFor(locked.length, base.packages, key48, signal); // base.packages holds only names the registry found, so 404s are never charged
+      if (res.destroyed) return;
       sendJson(res, 200, { ...base, history });
     } finally {
       abort.abort(); // stops any worker still queued, e.g. after a lookup threw
