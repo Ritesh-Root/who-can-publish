@@ -149,3 +149,16 @@ test("R44: the publishes hypertable uses 1-year chunks and the create stays re-r
   const sql = readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8');
   assert.match(sql, /create_hypertable\('publishes', by_range\('published_at', INTERVAL '1 year'\), if_not_exists => true\)/);
 });
+
+test('C-M2: countSaved is one count query on packages with history, and returns a number', async () => {
+  const f = fake();
+  const seen: { text: string; values: unknown[] }[] = [];
+  (f.pool as unknown as { query: unknown }).query = async (text: string, values: unknown[]) => (seen.push({ text, values }), { rows: [{ count: '7' }] });
+  const n = await createPgStore(URL_OK, f.make).countSaved(['a', 'b']);
+  assert.equal(n, 7);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0]!.text, /SELECT count\(\*\) FROM packages WHERE name = ANY\(\$1(::text\[\])?\) AND history_at IS NOT NULL/);
+  assert.deepEqual(seen[0]!.values, [['a', 'b']]);
+  assert.equal(await createPgStore(URL_OK, f.make).countSaved([]), 0);
+  assert.equal(seen.length, 1, 'no query for an empty list');
+});

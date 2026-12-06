@@ -38,7 +38,7 @@ export type SeedDeps = {
   log(line: string): void;
 };
 
-export async function runSeed(deps: SeedDeps): Promise<{ templates: number; failed: number; enqueued: number; saved: number }> {
+export async function runSeed(deps: SeedDeps): Promise<{ templates: number; failed: number; enqueued: number; saved: number | null }> {
   const names = new Set<string>();
   let failed = 0;
   for (const template of deps.templates) {
@@ -62,10 +62,24 @@ export async function runSeed(deps: SeedDeps): Promise<{ templates: number; fail
     deps.backfill.enqueue(all.slice(i, i + SLICE));
     await deps.backfill.idle();
   }
-  // The backfill does not retry 429s, 5xx or timeouts, so report what actually landed.
-  const saved = await deps.saved(all);
-  deps.log(`templates ${total}, failed ${failed}, enqueued ${all.length}, saved ${saved}`);
-  await deps.refresh();
+  // Refresh first: it is the step that matters. The backfill does not retry 429s, 5xx or timeouts, so then
+  // count what actually landed; a failed count only leaves that number unknown.
+  let refreshError: unknown;
+  let refreshFailed = false;
+  try {
+    await deps.refresh();
+  } catch (err) {
+    refreshFailed = true;
+    refreshError = err;
+  }
+  let saved: number | null = null;
+  try {
+    saved = await deps.saved(all);
+  } catch {
+    // the error text can carry connection details; only the count's absence is reported
+  }
+  deps.log(`templates ${total}, failed ${failed}, enqueued ${all.length}, saved ${saved ?? 'unknown'}`);
+  if (refreshFailed) throw refreshError;
   return { templates: total, failed, enqueued: all.length, saved };
 }
 
@@ -123,11 +137,7 @@ if (import.meta.main) {
       templates: TEMPLATES,
       lockfileFor: (deps) => npmLockfile(deps),
       backfill,
-      async saved(names) {
-        let n = 0;
-        for (let i = 0; i < names.length; i += SLICE) n += (await store.history(names.slice(i, i + SLICE))).size;
-        return n;
-      },
+      saved: (names) => store.countSaved(names),
       refresh: () => store.refreshTrend(),
       log: (line) => process.stdout.write(`${line}\n`),
     });
