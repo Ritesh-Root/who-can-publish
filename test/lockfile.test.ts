@@ -144,3 +144,22 @@ test('mismatched entries still dedupe on the tarball identity', () => {
   assert.deepEqual(parsed.packages, [{ name: 'z', version: '1.0.0', hasInstallScript: false }]);
   assert.equal(parsed.mismatched, 1);
 });
+
+test('S-L4: kept entries without `resolved` are counted as unresolved; resolved ones are not', () => {
+  const lock = {
+    lockfileVersion: 3,
+    packages: {
+      '': {},
+      'node_modules/with': { version: '1.0.0', resolved: 'https://registry.npmjs.org/with/-/with-1.0.0.tgz' },
+      'node_modules/without': { version: '1.0.0' },
+      'node_modules/@s/without': { version: '2.0.0' },
+      'node_modules/dup': { version: '1.0.0' },
+      'node_modules/a/node_modules/dup': { version: '1.0.0' }, // deduped, so counted once
+      'node_modules/bad': { version: '^1' }, // invalid, not kept, not counted
+    },
+  };
+  const parsed = parseLockfile(JSON.stringify(lock));
+  assert.deepEqual(parsed.packages.map((p) => p.name), ['with', 'without', '@s/without', 'dup']);
+  assert.equal(parsed.unresolved, 3);
+  assert.equal(parseLockfile(fixture('lock-v3-basic.json')).unresolved, 0);
+});

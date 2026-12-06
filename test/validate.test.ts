@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { isValidName, isValidVersion, encodeName } from '../src/core/validate.ts';
 
 test('isValidName accepts plain, scoped and dotted names', () => {
-  for (const name of ['react', '@babel/core', 'lodash.merge', 'a-b_c~d', 'a'.repeat(214)]) {
+  for (const name of ['react', '@babel/core', 'lodash.merge', 'a-b_c~d', 'a'.repeat(214), 'JSONStream', '@Scope/Pkg']) {
     assert.equal(isValidName(name), true, name);
   }
 });
 
-test('isValidName rejects traversal, extra slashes, case, empties and overlong names', () => {
-  const bad = ['../x', 'a/b', '@a/b/c', 'Upper', '@Scope/pkg', '', 'has space', '.hidden', '_private', '@/x', '@a/', 'a%2fb', 'a\n', 'a'.repeat(215)];
+test('isValidName rejects traversal, extra slashes, empties and overlong names', () => {
+  const bad = ['../x', 'a/b', '@a/b/c', '/Upper', '../X', '', 'has space', '.hidden', '_private', '@/x', '@a/', 'a%2fb', 'a\n', 'a'.repeat(215)];
   for (const name of bad) {
     assert.equal(isValidName(name), false, JSON.stringify(name));
   }

@@ -1,4 +1,5 @@
-const NAME_PART = /^[a-z0-9~-][a-z0-9-._~]*$/;
+// Legacy names such as JSONStream have capitals; they are still URL-safe, so only the character set grows.
+const NAME_PART = /^[a-zA-Z0-9~-][a-zA-Z0-9-._~]*$/;
 const SEMVER =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
 

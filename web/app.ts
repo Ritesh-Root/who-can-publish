@@ -6,7 +6,6 @@ import type { ParsedLockfile } from '../src/core/types.ts';
 import type { TrendPoint } from '../src/server/store.ts';
 import type { PollState } from './helpers.ts';
 import {
-  FIX_SETTINGS,
   MAX_FILE_BYTES,
   MAX_PACKAGES,
   MAX_POSTS,
@@ -19,6 +18,7 @@ import {
   historyView,
   httpsUrl,
   overlayLocalCounts,
+  unresolvedNote,
   percent,
   plural,
   recentWeeks,
@@ -207,8 +207,7 @@ function renderFixes(r: Report): void {
     ...r.fixes.map((f) => {
       const li = el('li', 'fix');
       li.append(el('h3', 'fix-title', f.title));
-      const setting = FIX_SETTINGS[f.id];
-      if (setting) li.append(el('code', 'chip fix-setting', setting));
+      if (f.setting) li.append(el('code', 'chip fix-setting', f.setting));
       li.append(el('p', 'fix-detail', f.detail));
       // The URL comes from the API response: link it only when it is https, otherwise show it as text.
       const href = httpsUrl(f.docsUrl);
@@ -331,6 +330,12 @@ async function readParsed(file: File, signal: AbortSignal): Promise<ParsedLockfi
   }
 }
 
+function showUnresolved(n: number): void {
+  const note = $('unresolved');
+  note.textContent = unresolvedNote(n);
+  note.hidden = n === 0;
+}
+
 async function analyse(file: File): Promise<void> {
   current?.abort(); // a new file cancels any request or poll still running
   const controller = new AbortController();
@@ -339,6 +344,7 @@ async function analyse(file: File): Promise<void> {
   stopCountUp();
   clearError();
   hideReport();
+  showUnresolved(0);
 
   const parsed = await readParsed(file, signal);
   if (!parsed || signal.aborted) return;
@@ -351,6 +357,7 @@ async function analyse(file: File): Promise<void> {
     return;
   }
 
+  showUnresolved(parsed.unresolved);
   const body = JSON.stringify(toRequestBody(parsed));
   setStatus(`Looking up ${plural(parsed.packages.length, 'package')}…`);
   let shown: Report | undefined; // last rendered report, so a failed poll can stop its history panel

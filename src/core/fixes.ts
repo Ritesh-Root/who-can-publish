@@ -1,4 +1,5 @@
-export type Fix = { id: string; title: string; detail: string; docsUrl: string };
+// `setting` is the one npm/pnpm config line the fix needs; fixes that are a practice, not a setting, have none.
+export type Fix = { id: string; title: string; detail: string; docsUrl: string; setting?: string };
 
 export const FIXES: Fix[] = [
   {
@@ -7,6 +8,7 @@ export const FIXES: Fix[] = [
     detail:
       'Hold back versions younger than a set age. npm: min-release-age in .npmrc (days; npm 11.10.0 or later). pnpm: minimumReleaseAge in pnpm-workspace.yaml (minutes; pnpm 10.16.0 or later). Renovate: minimumReleaseAge, a duration string such as "3 days".',
     docsUrl: 'https://pnpm.io/settings/dependency-resolution',
+    setting: 'min-release-age',
   },
   {
     id: 'install-scripts',
@@ -14,6 +16,7 @@ export const FIXES: Fix[] = [
     detail:
       'Stop dependencies from running code at install time. npm: ignore-scripts=true (boolean) in .npmrc. pnpm: allowBuilds, a map in pnpm-workspace.yaml listing the packages allowed to run build scripts (replaces onlyBuiltDependencies; pnpm 10.26.0 or later).',
     docsUrl: 'https://pnpm.io/settings/build',
+    setting: 'ignore-scripts=true',
   },
   {
     id: 'pnpm-trust-policy',
@@ -21,6 +24,7 @@ export const FIXES: Fix[] = [
     detail:
       'Set trustPolicy: no-downgrade in pnpm-workspace.yaml (pnpm 10.21.0 or later). Install fails when a version has weaker publishing evidence than an earlier version of the same package.',
     docsUrl: 'https://pnpm.io/supply-chain-security',
+    setting: 'trustPolicy: no-downgrade',
   },
   {
     id: 'ask-trusted-publishing',

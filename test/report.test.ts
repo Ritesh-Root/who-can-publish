@@ -19,6 +19,7 @@ const parsedOf = (
   packages: pkgs.map(([name, version, hasInstallScript]) => ({ name, version, hasInstallScript: hasInstallScript ?? false })),
   skipped: { nonRegistry: 0, bundled: 0, invalid: 0 },
   mismatched: 0,
+  unresolved: 0,
   ...over,
 });
 
@@ -131,7 +132,7 @@ test('unknown collaborators or a missing map entry count as notFound/failed, not
 });
 
 test('skips and mismatched are copied from the parsed lockfile', () => {
-  const parsed = parsedOf([['a', '1.0.0']], { skipped: { nonRegistry: 3, bundled: 2, invalid: 1 }, mismatched: 4 });
+  const parsed = parsedOf([['a', '1.0.0']], { skipped: { nonRegistry: 3, bundled: 2, invalid: 1 }, mismatched: 4, unresolved: 5 });
   const r = buildReport({
     parsed,
     versions: new Map([['a@1.0.0', facts('a', '1.0.0')]]),
@@ -142,6 +143,7 @@ test('skips and mismatched are copied from the parsed lockfile', () => {
   assert.equal(r.totals.bundled, 2);
   assert.equal(r.totals.invalid, 1);
   assert.equal(r.totals.mismatched, 4);
+  assert.equal(r.totals.unresolved, 5);
 });
 
 test('history passes through and fixes are the FIXES list', () => {
@@ -169,7 +171,7 @@ test('no-ranking guard: no account-keyed counts anywhere in the report', () => {
   }
   assert.deepEqual(Object.keys(r.totals).sort(), [
     'accounts', 'botAccounts', 'bundled', 'failed', 'installScripts', 'invalid', 'mismatched',
-    'nonRegistry', 'notFound', 'packages', 'provenance', 'trusted',
+    'nonRegistry', 'notFound', 'packages', 'provenance', 'trusted', 'unresolved',
   ]);
 });
 
@@ -196,4 +198,16 @@ test('fix details name the exact config keys and units', () => {
   for (const s of ['min-release-age', 'minimumReleaseAge', 'ignore-scripts', 'allowBuilds', 'trustPolicy: no-downgrade', 'days', 'minutes']) {
     assert.ok(text.includes(s), s);
   }
+});
+
+test('C-M1: fix settings live on the fixes themselves, with the values the page showed before', () => {
+  assert.deepEqual(
+    FIXES.filter((f) => f.setting !== undefined).map((f) => [f.id, f.setting]),
+    [
+      ['release-age-cooldown', 'min-release-age'],
+      ['install-scripts', 'ignore-scripts=true'],
+      ['pnpm-trust-policy', 'trustPolicy: no-downgrade'],
+    ],
+  );
+  assert.equal(FIXES.length, 5);
 });

@@ -14,6 +14,7 @@ import {
   overlayLocalCounts,
   percent,
   plural,
+  unresolvedNote,
   recentWeeks,
   toRequestBody,
   trendPath,
@@ -28,6 +29,7 @@ const parsed: ParsedLockfile = {
   ],
   skipped: { nonRegistry: 2, bundled: 1, invalid: 3 },
   mismatched: 4,
+  unresolved: 5,
 };
 
 test('toRequestBody sends only name, version and hasInstallScript', () => {
@@ -87,9 +89,9 @@ test('plural picks the singular only for 1', () => {
 });
 
 test('overlayLocalCounts copies lockfile-only counts onto the server report', () => {
-  const report = { totals: { packages: 2, nonRegistry: 0, bundled: 0, invalid: 0, mismatched: 0 } } as unknown as Report;
+  const report = { totals: { packages: 2, nonRegistry: 0, bundled: 0, invalid: 0, mismatched: 0, unresolved: 0 } } as unknown as Report;
   const out = overlayLocalCounts(report, parsed);
-  assert.deepEqual(out.totals, { packages: 2, nonRegistry: 2, bundled: 1, invalid: 3, mismatched: 4 });
+  assert.deepEqual(out.totals, { packages: 2, nonRegistry: 2, bundled: 1, invalid: 3, mismatched: 4, unresolved: 5 });
   assert.equal(report.totals.nonRegistry, 0, 'input is not mutated');
 });
 
@@ -173,4 +175,10 @@ test('polling stays under the rate limit and inside two minutes', () => {
   assert.ok(MAX_POSTS <= 9);
   assert.ok((MAX_POSTS - 1) * POLL_INTERVAL_MS <= 120_000);
   assert.equal(MAX_FILE_BYTES, 10 * 1024 * 1024);
+});
+
+test('S-L4: unresolvedNote is empty for 0 and says the names were looked up on the public registry otherwise', () => {
+  assert.equal(unresolvedNote(0), '');
+  assert.match(unresolvedNote(1), /^1 entry in this lockfile has no resolved URL, so its name was looked up on the public npm registry\./);
+  assert.match(unresolvedNote(3), /^3 entries in this lockfile have no resolved URL, so their names were looked up on the public npm registry\./);
 });

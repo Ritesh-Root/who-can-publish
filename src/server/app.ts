@@ -469,7 +469,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
       if (res.destroyed) return; // client gone: nothing to write
 
       // The page only sends packages, so lockfile-level counts are zero here; it overlays its own.
-      const parsed = { packages: locked, skipped: { nonRegistry: 0, bundled: 0, invalid: 0 }, mismatched: 0 };
+      const parsed = { packages: locked, skipped: { nonRegistry: 0, bundled: 0, invalid: 0 }, mismatched: 0, unresolved: 0 };
       const base = buildReport({ parsed, versions, collaborators, history: { status: 'unavailable' } });
       const history = await historyFor(locked.length, base.packages, key48); // base.packages holds only names the registry found, so 404s are never charged
       sendJson(res, 200, { ...base, history });

@@ -11,7 +11,8 @@
     "who-can-publish": "dist/src/cli/main.js"
   },
   "files": [
-    "dist"
+    "dist/src/cli",
+    "dist/src/core"
   ],
   "repository": {
     "type": "git",

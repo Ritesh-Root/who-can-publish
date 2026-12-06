@@ -14,11 +14,17 @@ export function toRequestBody(parsed: ParsedLockfile): { packages: LockedPackage
   return { packages: parsed.packages.map(({ name, version, hasInstallScript }) => ({ name, version, hasInstallScript })) };
 }
 
+/** Shown next to the privacy note: without `resolved`, the name in the lockfile is trusted as public. */
+export function unresolvedNote(n: number): string {
+  if (n <= 0) return '';
+  return `${n === 1 ? '1 entry in this lockfile has' : `${n.toLocaleString('en-US')} entries in this lockfile have`} no resolved URL, so ${n === 1 ? 'its name was' : 'their names were'} looked up on the public npm registry. If any is a private package, its name was sent.`;
+}
+
 /** The server never sees the lockfile, so these counts come from the local parse. */
 export function overlayLocalCounts(report: Report, parsed: ParsedLockfile): Report {
   return {
     ...report,
-    totals: { ...report.totals, ...parsed.skipped, mismatched: parsed.mismatched },
+    totals: { ...report.totals, ...parsed.skipped, mismatched: parsed.mismatched, unresolved: parsed.unresolved },
   };
 }
 
@@ -125,10 +131,3 @@ export function errorForStatus(status: number): string {
       return `The server could not build the report (HTTP ${status}). Try again in a moment.`;
   }
 }
-
-/** The one setting to show as a code chip per fix; fixes without a single setting get none. */
-export const FIX_SETTINGS: Record<string, string> = {
-  'release-age-cooldown': 'min-release-age',
-  'install-scripts': 'ignore-scripts=true',
-  'pnpm-trust-policy': 'trustPolicy: no-downgrade',
-};
