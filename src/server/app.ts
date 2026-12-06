@@ -5,11 +5,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import type { Facts } from '../core/facts.ts';
-import { historySignalsMany } from '../core/history.ts';
+import { signalsFromFacts } from '../core/history.ts';
 import { mapPool } from '../core/pool.ts';
 import { buildReport } from '../core/report.ts';
 import type { PackageRow } from '../core/report.ts';
-import type { HistorySignal, HistoryState, LockedPackage, VersionFacts } from '../core/types.ts';
+import type { HistoryFact, HistorySignal, HistoryState, LockedPackage, VersionFacts } from '../core/types.ts';
 import { isValidName, isValidVersion } from '../core/validate.ts';
 import type { createBackfill } from './backfill.ts';
 import type { Store, TrendPoint } from './store.ts';
@@ -298,9 +298,9 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     return trendRunning;
   }
 
-  // A package is ready when the store holds rows for its name that include the locked version.
+  // A package is ready when the store has history for its name that includes the locked version.
   // Anything else is pending and its name is queued; failure to ask the store means unavailable.
-  // The store is read in batches of names and each batch's rows are dropped after its signals are computed.
+  // The store is asked, in batches of names, for per-version facts the database computes, so no history rows cross the network.
   // `signal` is the request's abort signal (client gone or deadline): once it fires, no more store calls, no enqueue
   // and no quota charge, and the answer is 'unavailable'.
   async function historyFor(requested: number, packages: PackageRow[], quotaClient: string, signal: AbortSignal): Promise<HistoryState> {
@@ -322,12 +322,13 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     for (let from = 0; from < names.length; from += HISTORY_BATCH_NAMES) {
       const batch = names.slice(from, from + HISTORY_BATCH_NAMES);
       if (signal.aborted) return { status: 'unavailable' };
-      let stored: Awaited<ReturnType<Store['history']>>;
+      let stored: HistoryFact[];
       let unavailable: Set<string>;
+      const pairs = batch.flatMap((name) => byName.get(name)!.map((i) => ({ name, version: packages[i]!.version })));
       try {
         // Racing the abort frees the request's slots at once instead of after a slow batch; the late store result is dropped.
         const got = await Promise.race([
-          Promise.all([withTimeout(store.history(batch), storeTimeoutMs), withTimeout(store.unavailable(batch), storeTimeoutMs)]),
+          Promise.all([withTimeout(store.historyFacts(pairs), storeTimeoutMs), withTimeout(store.unavailable(batch), storeTimeoutMs)]),
           stopped,
         ]);
         if (got === 'stopped') return { status: 'unavailable' };
@@ -335,17 +336,17 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
       } catch {
         return { status: 'unavailable' };
       }
+      const foundKeys = new Set(stored.filter((f) => f.found).map((f) => `${f.name}\0${f.version}`));
       const ready: number[] = [];
       for (const name of batch) {
         for (const i of byName.get(name)!) {
           const p = packages[i]!;
           if (unavailable.has(name)) results[i] = 'skip';
-          else if (!stored.get(name)?.some((r) => r.version === p.version)) results[i] = 'pending';
+          else if (!foundKeys.has(`${name}\0${p.version}`)) results[i] = 'pending';
           else ready.push(i);
         }
       }
-      const rows = ready.length > 0 ? batch.flatMap((n) => stored.get(n) ?? []) : [];
-      const found = historySignalsMany(ready.map((i) => packages[i]!), rows);
+      const found = signalsFromFacts(ready.map((i) => packages[i]!), stored);
       ready.forEach((i, k) => (results[i] = found[k]!));
     }
 

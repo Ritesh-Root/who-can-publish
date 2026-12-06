@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { registryFacts } from '../src/core/facts.ts';
 import { userAgent } from '../src/core/user-agent.ts';
-import type { PublishRow } from '../src/core/types.ts';
+import type { HistoryFact, PublishRow } from '../src/core/types.ts';
 import { createHandler } from '../src/server/app.ts';
 import { createBackfill } from '../src/server/backfill.ts';
 import { cachedFacts } from '../src/server/facts-cache.ts';
@@ -24,8 +24,30 @@ export function memoryStore(): Store {
   const rows = new Map<string, PublishRow[]>();
   const unavailable = new Set<string>();
   return {
-    async history(names) {
-      return new Map(names.filter((n) => rows.has(n)).map((n) => [n, rows.get(n)!]));
+    // Same rules as the Postgres store: "before" is (publishedAt, version); the first row of a version is the locked one.
+    async historyFacts(pairs) {
+      const out: HistoryFact[] = [];
+      const seen = new Set<string>();
+      for (const { name, version } of pairs) {
+        const list = rows.get(name);
+        const dup = `${name}\0${version}`;
+        if (!list || seen.has(dup)) continue;
+        seen.add(dup);
+        const at = (r: PublishRow) => Date.parse(r.publishedAt);
+        const locked = list.filter((r) => r.version === version).sort((a, b) => at(a) - at(b))[0];
+        const earlier = locked ? list.filter((r) => at(r) < at(locked) || (at(r) === at(locked) && r.version < locked.version)) : [];
+        out.push({
+          name,
+          version,
+          found: locked !== undefined,
+          publisher: locked?.publisher ?? null,
+          trusted: locked?.trusted ?? false,
+          hasEarlier: earlier.length > 0,
+          trustedBefore: earlier.some((r) => r.trusted),
+          publisherSeenBefore: locked?.publisher != null && earlier.some((r) => r.publisher === locked.publisher),
+        });
+      }
+      return out;
     },
     async saveHistory(name, saved) {
       rows.set(name, saved);

@@ -1,10 +1,11 @@
 import pg from 'pg';
-import type { PublishRow } from '../core/types.ts';
+import type { HistoryFact, PublishRow } from '../core/types.ts';
 
 export type TrendPoint = { week: string; total: number; trusted: number };
 
 export interface Store {
-  history(names: string[]): Promise<Map<string, PublishRow[]>>;
+  /** One fact per distinct requested pair whose name has stored history; computed in SQL so no history rows travel. */
+  historyFacts(pairs: { name: string; version: string }[]): Promise<HistoryFact[]>;
   saveHistory(name: string, rows: PublishRow[]): Promise<void>;
   markUnavailable(name: string): Promise<void>;
   unavailable(names: string[]): Promise<Set<string>>;
@@ -65,33 +66,42 @@ export function createPgStore(
   pool.on('error', noop);
 
   return {
-    async history(names) {
-      const out = new Map<string, PublishRow[]>();
-      if (names.length === 0) return out;
-      // LEFT JOIN: a package with history_at set but no publishes is known, with no rows.
-      const { rows } = await pool.query<Partial<PublishRecord> & { pkg: string }>(
-        `SELECT k.name AS pkg, p.version, p.published_at, p.publisher, p.trusted, p.provenance, p.install_script
-           FROM packages k
-           LEFT JOIN publishes p ON p.name = k.name
-          WHERE k.name = ANY($1::text[]) AND k.history_at IS NOT NULL
-          ORDER BY k.name, p.published_at, p.version`,
-        [names],
+    async historyFacts(pairs) {
+      if (pairs.length === 0) return [];
+      // `l` is the locked version's first row; "before" is the (published_at, version) order the history is read in.
+      // With no locked row the tuple compares are NULL, so every EXISTS is false.
+      const { rows } = await pool.query<{
+        name: string; version: string; found: boolean; publisher: string | null; trusted: boolean;
+        has_earlier: boolean; trusted_before: boolean; publisher_seen_before: boolean;
+      }>(
+        `SELECT q.name, q.version, l.version IS NOT NULL AS found, l.publisher, COALESCE(l.trusted, false) AS trusted,
+                b.has_earlier, b.trusted_before, b.publisher_seen_before
+           FROM (SELECT DISTINCT n AS name, v AS version FROM unnest($1::text[], $2::text[]) AS u(n, v)) q
+           JOIN packages k ON k.name = q.name AND k.history_at IS NOT NULL
+           LEFT JOIN LATERAL (
+             SELECT p.version, p.published_at, p.publisher, p.trusted
+               FROM publishes p
+              WHERE p.name = q.name AND p.version = q.version
+              ORDER BY p.published_at
+              LIMIT 1
+           ) l ON true
+           CROSS JOIN LATERAL (
+             SELECT EXISTS (SELECT 1 FROM publishes e WHERE e.name = q.name AND (e.published_at, e.version) < (l.published_at, l.version)) AS has_earlier,
+                    EXISTS (SELECT 1 FROM publishes e WHERE e.name = q.name AND (e.published_at, e.version) < (l.published_at, l.version) AND e.trusted) AS trusted_before,
+                    EXISTS (SELECT 1 FROM publishes e WHERE e.name = q.name AND (e.published_at, e.version) < (l.published_at, l.version) AND e.publisher = l.publisher) AS publisher_seen_before
+           ) b`,
+        [pairs.map((p) => p.name), pairs.map((p) => p.version)],
       );
-      for (const r of rows) {
-        const list = out.get(r.pkg) ?? [];
-        out.set(r.pkg, list);
-        if (r.version === undefined || r.version === null) continue;
-        list.push({
-          name: r.pkg,
-          version: r.version,
-          publishedAt: r.published_at!.toISOString(),
-          publisher: r.publisher ?? null,
-          trusted: r.trusted!,
-          provenance: r.provenance!,
-          installScript: r.install_script!,
-        });
-      }
-      return out;
+      return rows.map((r) => ({
+        name: r.name,
+        version: r.version,
+        found: r.found,
+        publisher: r.publisher ?? null,
+        trusted: r.trusted,
+        hasEarlier: r.has_earlier,
+        trustedBefore: r.trusted_before,
+        publisherSeenBefore: r.publisher_seen_before,
+      }));
     },
 
     async saveHistory(name, rows) {

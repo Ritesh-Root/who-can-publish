@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { historySignalsMany, signalsFromFacts } from '../src/core/history.ts';
 import { memoryStore, weekOf } from '../scripts/dev.ts';
 
 const row = (name: string, version: string, publishedAt: string, trusted: boolean) => ({
@@ -21,5 +22,23 @@ test('memoryStore trend counts weekly totals and trusted publishes in order', as
   ]);
   await store.markUnavailable('c');
   assert.deepEqual([...(await store.unavailable(['a', 'c']))], ['c']);
-  assert.deepEqual([...(await store.history(['a', 'z'])).keys()], ['a']);
+});
+
+test('R49: memoryStore historyFacts follows the SQL rules: only names with history, one fact per distinct pair', async () => {
+  const store = memoryStore();
+  const a = [
+    { ...row('a', '1.0.0', '2026-01-01T00:00:00.000Z', true), publisher: 'x' },
+    { ...row('a', '1.1.0', '2026-01-02T00:00:00.000Z', false), publisher: 'y' },
+    { ...row('a', '1.1.0', '2026-01-03T00:00:00.000Z', true), publisher: 'z' },
+  ];
+  await store.saveHistory('a', a);
+  await store.saveHistory('empty', []);
+  const pairs = [
+    { name: 'a', version: '1.1.0' }, { name: 'a', version: '1.1.0' }, { name: 'a', version: '1.0.0' }, { name: 'a', version: '9.9.9' },
+    { name: 'empty', version: '1.0.0' }, { name: 'z', version: '1.0.0' },
+  ];
+  const facts = await store.historyFacts(pairs);
+  assert.deepEqual(facts.map((f) => [f.name, f.version, f.found]), [['a', '1.1.0', true], ['a', '1.0.0', true], ['a', '9.9.9', false], ['empty', '1.0.0', false]]);
+  assert.deepEqual(signalsFromFacts(pairs, facts), historySignalsMany(pairs, a));
+  assert.deepEqual(signalsFromFacts(pairs, facts)[0]!.map((s) => s.kind), ['trust-downgrade', 'first-time-publisher']);
 });

@@ -14,7 +14,7 @@ function fakeStore() {
   const unavailable: string[] = [];
   const calls: string[] = [];
   const store: Store = {
-    history: async () => (calls.push('history'), new Map()),
+    historyFacts: async () => (calls.push('history'), []),
     saveHistory: async (name, rows) => void (calls.push('save'), saved.set(name, rows)),
     markUnavailable: async (name) => void (calls.push('unavailable'), unavailable.push(name)),
     trend: async (): Promise<TrendPoint[]> => (calls.push('trend'), []),
