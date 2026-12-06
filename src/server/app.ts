@@ -5,11 +5,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import type { Facts } from '../core/facts.ts';
-import { historySignals } from '../core/history.ts';
+import { historySignalsMany } from '../core/history.ts';
 import { mapPool } from '../core/pool.ts';
 import { buildReport } from '../core/report.ts';
 import type { PackageRow } from '../core/report.ts';
-import type { HistoryState, LockedPackage, VersionFacts } from '../core/types.ts';
+import type { HistorySignal, HistoryState, LockedPackage, VersionFacts } from '../core/types.ts';
 import { isValidName, isValidVersion } from '../core/validate.ts';
 import type { createBackfill } from './backfill.ts';
 import type { Store, TrendPoint } from './store.ts';
@@ -37,8 +37,16 @@ const TREND_CACHE_MS = 60_000;
 const TREND_FAILURE_MS = 10_000;
 const BUDGET = 5000; // uncached registry lookups per client per BUDGET_WINDOW_MS
 const BUDGET_WINDOW_MS = 600_000;
+const GLOBAL_BUDGET = 20_000; // uncached registry lookups, all clients together, per BUDGET_WINDOW_MS
+const BUDGET_BUCKET_MS = 10_000;
 const MAX_REPORTS_IN_FLIGHT = 8;
-const MAX_REPORTS_PER_CLIENT = 2;
+const MAX_REPORTS_PER_CLIENT = 2; // per IPv6 /56 (per address for IPv4)
+const MAX_REPORTS_PER_48 = 4; // per IPv6 /48
+const MAX_VERSIONS_PER_NAME = 50;
+const HISTORY_BATCH_NAMES = 250;
+const MAX_ENQUEUE_PER_REQUEST = 500;
+const DAILY_ENQUEUE_QUOTA = 5000; // newly enqueued names per rolling day, all clients together
+const DAY_MS = 86_400_000;
 const DEFAULT_DEADLINE_MS = 45_000;
 const DEFAULT_STORE_TIMEOUT_MS = 5000;
 
@@ -68,10 +76,10 @@ export function clientIp(socketAddress: string | undefined, forwardedFor: string
 }
 
 /**
- * Client key: IPv6 clients share one key per /64 (one subscriber holds the whole prefix), or per /56 when
- * `prefixBits` is 56 (a subscriber may hold 256 /64s). IPv4-mapped addresses key as plain IPv4.
+ * Client key: IPv6 clients share one key per /64 (one subscriber holds the whole prefix), per /56 when
+ * `prefixBits` is 56 (a subscriber may hold 256 /64s), or per /48 when it is 48. IPv4-mapped addresses key as plain IPv4.
  */
-export function ipKey(ip: string, prefixBits: 64 | 56 = 64): string {
+export function ipKey(ip: string, prefixBits: 64 | 56 | 48 = 64): string {
   if (isIP(ip) !== 6) return ip;
   let text = ip.split('%')[0]!.toLowerCase();
   const tail = text.slice(text.lastIndexOf(':') + 1);
@@ -85,8 +93,8 @@ export function ipKey(ip: string, prefixBits: 64 | 56 = 64): string {
   const groups = rest === undefined ? left : [...left, ...Array<string>(8 - left.length - right.length).fill('0'), ...right];
   const n = groups.map((g) => parseInt(g, 16));
   if (n.slice(0, 5).every((g) => g === 0) && n[5] === 0xffff) return `${n[6]! >> 8}.${n[6]! & 255}.${n[7]! >> 8}.${n[7]! & 255}`;
-  const last = prefixBits === 64 ? n[3]! : n[3]! & 0xff00;
-  return `v6:${[...n.slice(0, 3), last].map((g) => g.toString(16)).join(':')}`;
+  const groups4 = prefixBits === 48 ? n.slice(0, 3) : [...n.slice(0, 3), prefixBits === 64 ? n[3]! : n[3]! & 0xff00];
+  return `v6:${groups4.map((g) => g.toString(16)).join(':')}`;
 }
 
 /** Rejects if the promise has not settled in `ms`; the late result is dropped. */
@@ -179,6 +187,7 @@ function parsePackages(text: string): LockedPackage[] | null {
   if (!isObject(body) || Object.keys(body).length !== 1 || !Array.isArray(body.packages)) return null;
   if (body.packages.length > MAX_PACKAGES) return null;
   const byKey = new Map<string, LockedPackage>();
+  const versionsPerName = new Map<string, number>();
   for (const item of body.packages as unknown[]) {
     if (!isObject(item)) return null;
     const { name, version, hasInstallScript } = item;
@@ -187,7 +196,13 @@ function parsePackages(text: string): LockedPackage[] | null {
     const key = `${name}@${version}`;
     const seen = byKey.get(key);
     if (seen) seen.hasInstallScript ||= hasInstallScript;
-    else byKey.set(key, { name, version, hasInstallScript });
+    else {
+      byKey.set(key, { name, version, hasInstallScript });
+      // One name with hundreds of versions is not an app's lockfile; it only costs history work.
+      const count = (versionsPerName.get(name) ?? 0) + 1;
+      if (count > MAX_VERSIONS_PER_NAME) return null;
+      versionsPerName.set(name, count);
+    }
   }
   return [...byKey.values()];
 }
@@ -203,6 +218,8 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
 
   const hits = new Map<string, { start: number; count: number }>();
   const spent = new Map<string, { t: number; n: number }[]>(); // uncached lookups charged per client
+  let globalSpent: { t: number; n: number }[] = []; // same, all clients, in 10 s buckets so it stays tiny
+  const chargedNames = new Map<string, number>(); // name -> when it was first enqueued; the rolling daily quota
   let lastPrune = now();
   // Both maps are swept once a minute and capped, oldest first, so they stay bounded.
   function prune(t: number): void {
@@ -214,6 +231,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
       if (keep.length > 0) spent.set(k, keep);
       else spent.delete(k);
     }
+    globalSpent = globalSpent.filter((e) => t - e.t < BUDGET_WINDOW_MS);
   }
   // True when this request is over the limit. Counts every request, so a flood of bad ones is limited too.
   function limited(key: string): boolean {
@@ -228,23 +246,32 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     }
     return ++entry.count > RATE_LIMIT;
   }
-  // Spends `n` uncached lookups from the client's rolling budget; false (and nothing spent) when it would not fit.
-  function charge(key: string, n: number): boolean {
+  // Spends `n` uncached lookups from the client's rolling budget and the server-wide one; nothing is spent
+  // unless both fit. 'client' and 'global' say which limit refused it.
+  function charge(key: string, n: number): 'ok' | 'client' | 'global' {
     const t = now();
     prune(t);
     const live = (spent.get(key) ?? []).filter((e) => t - e.t < BUDGET_WINDOW_MS);
-    if (live.reduce((sum, e) => sum + e.n, 0) + n > BUDGET) return false;
+    if (live.reduce((sum, e) => sum + e.n, 0) + n > BUDGET) return 'client';
+    const live2 = globalSpent.filter((e) => t - e.t < BUDGET_WINDOW_MS);
+    if (live2.reduce((sum, e) => sum + e.n, 0) + n > GLOBAL_BUDGET) return 'global';
     if (n > 0) {
       live.push({ t, n });
       spent.delete(key);
       spent.set(key, live);
       while (spent.size > RATE_MAX_IPS) spent.delete(spent.keys().next().value as string);
+      const bucket = t - (t % BUDGET_BUCKET_MS);
+      const last = live2.at(-1);
+      if (last?.t === bucket) last.n += n;
+      else live2.push({ t: bucket, n });
+      globalSpent = live2;
     }
-    return true;
+    return 'ok';
   }
 
   let inFlight = 0; // report requests currently doing lookups
-  const perClient = new Map<string, number>(); // same, per rate-limit key; entries are deleted at zero
+  const perClient = new Map<string, number>(); // same, per IPv6 /56 (or IPv4 address); entries are deleted at zero
+  const per48 = new Map<string, number>(); // same, per IPv6 /48 (IPv4 keys equal the address and never reach the cap)
   let trendCache: { at: number; points: TrendPoint[] } | undefined;
   let trendFailedAt = -Infinity;
   let trendRunning: Promise<TrendPoint[]> | undefined;
@@ -271,42 +298,85 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
 
   // A package is ready when the store holds rows for its name that include the locked version.
   // Anything else is pending and its name is queued; failure to ask the store means unavailable.
+  // The store is read in batches of names and each batch's rows are dropped after its signals are computed.
   async function historyFor(requested: number, packages: PackageRow[]): Promise<HistoryState> {
     // Every lookup failed: nothing to judge, so never claim "ready with no signals".
     if (packages.length === 0) return requested > 0 ? { status: 'unavailable' } : { status: 'ready', signals: [] };
-    const names = [...new Set(packages.map((p) => p.name))];
-    let stored: Awaited<ReturnType<Store['history']>>;
-    let unavailable: Set<string>;
-    try {
-      [stored, unavailable] = await Promise.all([
-        withTimeout(store.history(names), storeTimeoutMs),
-        withTimeout(store.unavailable(names), storeTimeoutMs),
-      ]);
-    } catch {
-      return { status: 'unavailable' };
+    const byName = new Map<string, number[]>(); // name -> indexes into `packages`, in first-seen order
+    packages.forEach((p, i) => {
+      const at = byName.get(p.name) ?? [];
+      byName.set(p.name, at);
+      at.push(i);
+    });
+    const names = [...byName.keys()];
+    // One entry per package: 'skip' (marked unavailable), 'pending', or its signals.
+    const results = new Array<'skip' | 'pending' | HistorySignal[]>(packages.length);
+    for (let from = 0; from < names.length; from += HISTORY_BATCH_NAMES) {
+      const batch = names.slice(from, from + HISTORY_BATCH_NAMES);
+      let stored: Awaited<ReturnType<Store['history']>>;
+      let unavailable: Set<string>;
+      try {
+        [stored, unavailable] = await Promise.all([
+          withTimeout(store.history(batch), storeTimeoutMs),
+          withTimeout(store.unavailable(batch), storeTimeoutMs),
+        ]);
+      } catch {
+        return { status: 'unavailable' };
+      }
+      const ready: number[] = [];
+      for (const name of batch) {
+        for (const i of byName.get(name)!) {
+          const p = packages[i]!;
+          if (unavailable.has(name)) results[i] = 'skip';
+          else if (!stored.get(name)?.some((r) => r.version === p.version)) results[i] = 'pending';
+          else ready.push(i);
+        }
+      }
+      const rows = ready.length > 0 ? batch.flatMap((n) => stored.get(n) ?? []) : [];
+      const found = historySignalsMany(ready.map((i) => packages[i]!), rows);
+      ready.forEach((i, k) => (results[i] = found[k]!));
     }
-    const signals = [];
+
     const pendingNames = new Set<string>();
+    packages.forEach((p, i) => results[i] === 'pending' && pendingNames.add(p.name));
+    const { enqueue, unavailableNames } = planBackfill([...pendingNames]);
+    if (enqueue.length > 0) backfill.enqueue(enqueue);
+
+    const signals: HistorySignal[] = [];
     let pending = 0;
     let skipped = 0;
-    for (const p of packages) {
-      if (unavailable.has(p.name)) {
-        skipped++;
-        continue;
-      }
-      const rows = stored.get(p.name);
-      if (!rows || !rows.some((r) => r.version === p.version)) {
-        pending++;
-        pendingNames.add(p.name);
-        continue;
-      }
-      signals.push(...historySignals(p, rows));
-    }
-    if (pending > 0) {
-      backfill.enqueue([...pendingNames]);
-      return { status: 'pending', pendingPackages: pending };
-    }
+    results.forEach((r, i) => {
+      if (r === 'skip' || (r === 'pending' && unavailableNames.has(packages[i]!.name))) skipped++;
+      else if (r === 'pending') pending++;
+      else signals.push(...r!);
+    });
+    if (pending > 0) return { status: 'pending', pendingPackages: pending };
     return skipped > 0 ? { status: 'ready', signals, unavailablePackages: skipped } : { status: 'ready', signals };
+  }
+
+  // Decides which not-ready names go to the backfill. At most 500 per request, and at most 5,000 newly enqueued
+  // names per rolling day across all clients. Names over the cap stay pending (the next poll continues); new names
+  // with no quota left are reported unavailable. Names enqueued earlier today cost no quota and are passed on again
+  // after the new ones, so a name whose fetch failed is retried.
+  function planBackfill(pendingNames: string[]): { enqueue: string[]; unavailableNames: Set<string> } {
+    const t = now();
+    for (const [name, at] of chargedNames) {
+      if (t - at < DAY_MS) break; // insertion order is time order
+      chargedNames.delete(name);
+    }
+    const enqueue: string[] = [];
+    const unavailableNames = new Set<string>();
+    const seen: string[] = [];
+    for (const name of pendingNames) {
+      if (chargedNames.has(name)) seen.push(name);
+      else if (chargedNames.size >= DAILY_ENQUEUE_QUOTA) unavailableNames.add(name);
+      else if (enqueue.length < MAX_ENQUEUE_PER_REQUEST) {
+        chargedNames.set(name, t);
+        enqueue.push(name);
+      }
+    }
+    for (const name of seen) if (enqueue.length < MAX_ENQUEUE_PER_REQUEST) enqueue.push(name);
+    return { enqueue, unavailableNames };
   }
 
   async function report(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -336,12 +406,17 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
     if (locked === null) return fail(res, 400, 'invalid request body');
 
     // In-flight slots and the lookup budget share one key (IPv6 /56); the rate limit stays on /64.
-    const budgetKey = ipKey(clientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined, trustProxy), 56);
+    // A /48 tier above it stops one subscriber from spreading requests over its /56s.
+    const address = clientIp(req.socket.remoteAddress, req.headers['x-forwarded-for'] as string | undefined, trustProxy);
+    const budgetKey = ipKey(address, 56);
+    const key48 = ipKey(address, 48);
     const mine = perClient.get(budgetKey) ?? 0;
-    if (mine >= MAX_REPORTS_PER_CLIENT) return fail(res, 429, 'too many requests in progress');
+    const mine48 = per48.get(key48) ?? 0;
+    if (mine >= MAX_REPORTS_PER_CLIENT || mine48 >= MAX_REPORTS_PER_48) return fail(res, 429, 'too many requests in progress');
     if (inFlight >= MAX_REPORTS_IN_FLIGHT) return fail(res, 503, 'server busy, try again shortly', { 'retry-after': '5' });
     inFlight++;
     perClient.set(budgetKey, mine + 1);
+    per48.set(key48, mine48 + 1);
     // Aborted when the client goes away or the deadline passes; lookups not yet started are then skipped.
     const abort = new AbortController();
     const { signal } = abort;
@@ -360,7 +435,9 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
         if (hit !== undefined) versions.set(`${p.name}@${p.version}`, hit);
         else todo.push(p);
       }
-      if (!charge(budgetKey, todo.length)) return fail(res, 429, 'too many new packages, try again later');
+      const charged = charge(budgetKey, todo.length);
+      if (charged === 'client') return fail(res, 429, 'too many new packages, try again later');
+      if (charged === 'global') return fail(res, 503, 'server busy, try again later', { 'retry-after': '60' });
 
       const stopped = new Promise<void>((resolve) => {
         if (signal.aborted) resolve();
@@ -397,6 +474,9 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
       const left = (perClient.get(budgetKey) ?? 1) - 1;
       if (left > 0) perClient.set(budgetKey, left);
       else perClient.delete(budgetKey);
+      const left48 = (per48.get(key48) ?? 1) - 1;
+      if (left48 > 0) per48.set(key48, left48);
+      else per48.delete(key48);
     }
   }
 

@@ -144,3 +144,8 @@ test('refreshTrend: CALLs the aggregate refresh through the pool with a 15 minut
   assert.equal(f.releases.length, 0);
   assert.equal(f.cfg()?.query_timeout, 10000); // request queries keep their 10 s limit
 });
+
+test("R44: the publishes hypertable uses 1-year chunks and the create stays re-runnable", () => {
+  const sql = readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8');
+  assert.match(sql, /create_hypertable\('publishes', by_range\('published_at', INTERVAL '1 year'\), if_not_exists => true\)/);
+});

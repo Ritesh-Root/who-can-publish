@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { registryFacts } from '../core/facts.ts';
+import { userAgent } from '../core/user-agent.ts';
 import { createHandler } from './app.ts';
 import { createBackfill } from './backfill.ts';
 import { cachedFacts } from './facts-cache.ts';
@@ -39,11 +40,11 @@ async function projectInfo(): Promise<{ root: string; version: string }> {
 const databaseUrl = process.env.DATABASE_URL;
 const allowedHosts = (process.env.ALLOWED_HOSTS ?? '').split(',').map((h) => h.trim()).filter((h) => h !== '');
 if (!databaseUrl || allowedHosts.length === 0) die('DATABASE_URL and ALLOWED_HOSTS are required');
-const port = intFromEnv('PORT', 3000, 1, 65535);
+const port = intFromEnv('PORT', 8787, 1, 65535);
 const concurrency = intFromEnv('BACKFILL_CONCURRENCY', 1, 1, 4);
 
 const { root, version } = await projectInfo();
-const userAgent = `who-can-publish/${version} (+https://github.com/OWNER/who-can-publish)`;
+const agent = userAgent(version);
 
 let store: ReturnType<typeof pgStore>;
 try {
@@ -53,8 +54,8 @@ try {
 }
 
 // At most 16 registry requests at once, server-wide: backfill gets `concurrency`, the report path gets the rest.
-const backfill = createBackfill({ store, userAgent, concurrency });
-const facts = cachedFacts(registryFacts({ userAgent }), { concurrency: 16 - concurrency });
+const backfill = createBackfill({ store, userAgent: agent, concurrency });
+const facts = cachedFacts(registryFacts({ userAgent: agent }), { concurrency: 16 - concurrency });
 
 const server = createServer(createHandler({ store, backfill, facts, allowedHosts, staticRoot: root }));
 server.headersTimeout = 10_000;

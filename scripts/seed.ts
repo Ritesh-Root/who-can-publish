@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { parseLockfile } from '../src/core/lockfile.ts';
+import { userAgent } from '../src/core/user-agent.ts';
 import { createBackfill } from '../src/server/backfill.ts';
 import { pgStore } from '../src/server/store.ts';
 
@@ -117,8 +118,7 @@ if (import.meta.main) {
   }
   try {
     const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
-    const userAgent = `who-can-publish/${pkg.version} (+https://github.com/OWNER/who-can-publish)`;
-    const backfill = createBackfill({ store, userAgent, concurrency: 2 });
+    const backfill = createBackfill({ store, userAgent: userAgent(pkg.version), concurrency: 2 });
     await runSeed({
       templates: TEMPLATES,
       lockfileFor: (deps) => npmLockfile(deps),

@@ -7,6 +7,7 @@ import { registryFacts } from '../core/facts.ts';
 import type { Facts } from '../core/facts.ts';
 import { LockfileError, parseLockfile } from '../core/lockfile.ts';
 import { mapPool } from '../core/pool.ts';
+import { userAgent } from '../core/user-agent.ts';
 import { buildReport } from '../core/report.ts';
 import type { VersionFacts } from '../core/types.ts';
 import { formatReport } from './format.ts';
@@ -125,7 +126,7 @@ async function main(): Promise<void> {
     readFile: readLockfile,
     stdout: (s) => void process.stdout.write(s),
     stderr: (s) => void process.stderr.write(s),
-    facts: registryFacts({ userAgent: `who-can-publish/${version} (+https://github.com/OWNER/who-can-publish)` }),
+    facts: registryFacts({ userAgent: userAgent(version) }),
     isTTY: process.stdout.isTTY === true,
   });
   process.exitCode = code;

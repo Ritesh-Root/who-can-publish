@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { publishRows, historySignals } from '../src/core/history.ts';
+import { publishRows, historySignals, historySignalsMany } from '../src/core/history.ts';
 import type { PublishRow } from '../src/core/types.ts';
 
 const packument: unknown = JSON.parse(
@@ -125,4 +125,44 @@ test('historySignals orders by publishedAt, not semver (backport 1.0.1 after 2.0
   // 2.0.0 sorts after 1.0.1 by semver but was published earlier than it, and 1.0.0 is earliest.
   assert.deepEqual(historySignals({ name: 'p', version: '1.0.0' }, rows), []);
   assert.deepEqual(historySignals({ name: 'p', version: '2.0.0' }, rows), []);
+});
+
+test('C-I1: a trusted locked version is never a first-time publisher, even when its publisher is new', () => {
+  const rows = [row('1.0.0', '2024-01-01T00:00:00.000Z', 'alice', false), row('1.1.0', '2024-02-01T00:00:00.000Z', 'GitHub Actions', true)];
+  assert.deepEqual(historySignals({ name: 'p', version: '1.1.0' }, rows), []);
+});
+
+test('historySignalsMany answers every locked entry exactly like historySignals, in input order', () => {
+  const rows = [
+    row('1.0.0', '2024-01-01T00:00:00.000Z', 'a', true),
+    row('1.1.0', '2024-02-01T00:00:00.000Z', 'b', false),
+    row('1.2.0', '2024-03-01T00:00:00.000Z', 'a', true),
+    row('0.5.0', '2023-12-01T00:00:00.000Z', 'z', false, 'q'),
+    row('0.6.0', '2023-12-02T00:00:00.000Z', 'y', false, 'q'),
+  ];
+  const locked = [
+    { name: 'p', version: '1.2.0' },
+    { name: 'q', version: '0.6.0' },
+    { name: 'p', version: '1.1.0' },
+    { name: 'p', version: '1.0.0' },
+    { name: 'p', version: '9.9.9' },
+    { name: 'none', version: '1.0.0' },
+  ];
+  const many = historySignalsMany(locked, rows);
+  assert.equal(many.length, locked.length);
+  locked.forEach((l, i) => assert.deepEqual(many[i], historySignals(l, rows), `${l.name}@${l.version}`));
+  assert.ok(many[1]!.length > 0 && many[2]!.length > 0, 'the comparison is not vacuous');
+});
+
+test('S-H1: 5,000 locked versions of one name against 5,000 stored rows take under 200 ms', () => {
+  const rows = Array.from({ length: 5000 }, (_, i) =>
+    row(`1.0.${i}`, new Date(Date.UTC(2020, 0, 1) + i * 3_600_000).toISOString(), `acct${i % 7}`, i % 3 === 0),
+  );
+  const locked = rows.map((r) => ({ name: r.name, version: r.version }));
+  const start = performance.now();
+  const out = historySignalsMany(locked, rows);
+  const ms = performance.now() - start;
+  assert.equal(out.length, 5000);
+  assert.ok(out.some((s) => s.length > 0));
+  assert.ok(ms < 200, `took ${ms.toFixed(0)} ms`);
 });

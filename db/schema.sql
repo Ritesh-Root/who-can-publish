@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS publishes (
   PRIMARY KEY (name, version, published_at)
 );
 
-SELECT create_hypertable('publishes', by_range('published_at'), if_not_exists => true);
+SELECT create_hypertable('publishes', by_range('published_at', INTERVAL '1 year'), if_not_exists => true);
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS trusted_weekly
 WITH (timescaledb.continuous) AS

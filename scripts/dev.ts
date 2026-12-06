@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { registryFacts } from '../src/core/facts.ts';
+import { userAgent } from '../src/core/user-agent.ts';
 import type { PublishRow } from '../src/core/types.ts';
 import { createHandler } from '../src/server/app.ts';
 import { createBackfill } from '../src/server/backfill.ts';
@@ -55,7 +56,7 @@ export function memoryStore(): Store {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const root = fileURLToPath(new URL('../', import.meta.url));
   const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
-  const userAgent = `who-can-publish/${version} (+https://github.com/OWNER/who-can-publish)`;
+  const agent = userAgent(version);
   const raw = process.env.PORT;
   const port = raw ? Number(raw) : 8787;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -64,8 +65,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
 
   const store = memoryStore();
-  const backfill = createBackfill({ store, userAgent, concurrency: 1 });
-  const facts = cachedFacts(registryFacts({ userAgent }));
+  const backfill = createBackfill({ store, userAgent: agent, concurrency: 1 });
+  const facts = cachedFacts(registryFacts({ userAgent: agent }));
   const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
   const server = createServer(createHandler({ store, backfill, facts, allowedHosts, staticRoot: root, trustProxy: false }));
   server.listen(port, '127.0.0.1', () => process.stdout.write(`who-can-publish dev server: http://127.0.0.1:${port}/\n`));

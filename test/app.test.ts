@@ -30,6 +30,7 @@ type Opts = {
   history?: Map<string, PublishRow[]>;
   unavailable?: Set<string>;
   historyThrows?: boolean;
+  historyFailOnCall?: number; // 1-based: that store.history call throws
   unavailableThrows?: boolean;
   trend?: TrendPoint[];
   trendThrows?: boolean;
@@ -51,6 +52,7 @@ type Opts = {
 async function start(o: Opts = {}) {
   const factCalls: string[] = [];
   const enqueued: string[][] = [];
+  const historyCalls: string[][] = [];
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   let trendCalls = 0;
@@ -84,6 +86,8 @@ async function start(o: Opts = {}) {
   };
   const store: Store = {
     async history(names) {
+      historyCalls.push([...names]);
+      if (o.historyFailOnCall === historyCalls.length) throw new Error('db down secret-host');
       if (o.hang) return never();
       if (o.historyThrows) throw new Error('db down secret-host');
       return new Map([...(o.history ?? new Map())].filter(([n]) => names.includes(n)));
@@ -112,7 +116,7 @@ async function start(o: Opts = {}) {
   allowedHosts.push(`127.0.0.1:${port}`);
   const url = `http://127.0.0.1:${port}`;
   return {
-    url, port, factCalls, enqueued, release, trendCalls: () => trendCalls,
+    url, port, factCalls, enqueued, historyCalls, release, trendCalls: () => trendCalls,
     close: () => new Promise<void>((r) => (server.closeAllConnections(), server.close(() => r()))),
     post: (body: unknown, headers: Record<string, string> = {}) =>
       fetch(`${url}/api/report`, {
@@ -852,5 +856,123 @@ test('R36b: only packages without a peeked result are charged', async () => {
     assert.equal((await s.post({ packages: [...many(4000), ...many(1000, 'n')] })).status, 200);
     assert.equal((await s.post({ packages: many(4000, 'm') })).status, 200);
     assert.equal((await s.post({ packages: many(1, 'z') })).status, 429);
+  });
+});
+
+const versionsOf = (name: string, n: number): Item[] => Array.from({ length: n }, (_, i) => ({ name, version: `1.0.${i}`, hasInstallScript: false }));
+
+test('S-H1: 51 distinct versions of one name gets 400; 50 is accepted', async () => {
+  await withServer({}, async (s) => {
+    const bad = await s.post({ packages: versionsOf('big', 51) });
+    assert.equal(bad.status, 400);
+    assert.equal(await bad.text(), '{"error":"invalid request body"}');
+    assert.deepEqual(s.factCalls, []);
+    assert.equal((await s.post({ packages: versionsOf('big', 50) })).status, 200);
+    // Repeats of one version are one distinct version, so they do not count twice.
+    assert.equal((await s.post({ packages: [...versionsOf('dup', 50), ...versionsOf('dup', 50)] })).status, 200);
+  });
+});
+
+const twoRows = (n: string) => [row(n, '0.9.0', '2024-01-01T00:00:00.000Z', 'x', true), row(n, '1.0.0', '2024-02-01T00:00:00.000Z', 'y')];
+
+test('R44: history is read in batches of 250 names and the report is unchanged', async () => {
+  const items = many(600);
+  const history = new Map(items.map((p) => [p.name, twoRows(p.name)]));
+  await withServer({ history }, async (s) => {
+    const res = await s.post({ packages: items });
+    assert.equal(res.status, 200);
+    const report = (await res.json()) as Report;
+    assert.deepEqual(s.historyCalls.map((c) => c.length), [250, 250, 100]);
+    assert.deepEqual(s.historyCalls.flat(), items.map((p) => p.name));
+    const expected = items.flatMap((p) => historySignals(p, twoRows(p.name)));
+    assert.equal(expected.length, 1200);
+    assert.deepEqual(report.history, { status: 'ready', signals: expected });
+  });
+});
+
+test('R44: one batch failing makes history unavailable and enqueues nothing', async () => {
+  await withServer({ historyFailOnCall: 2 }, async (s) => {
+    const res = await s.post({ packages: many(600) });
+    assert.equal(res.status, 200);
+    assert.deepEqual(((await res.json()) as Report).history, { status: 'unavailable' });
+    assert.deepEqual(s.enqueued, []);
+  });
+});
+
+test('R45: a 5th concurrent request from one IPv6 /48 spread over different /56s gets 429', async () => {
+  assert.equal(ipKey('2001:db8:1:200::1', 48), ipKey('2001:db8:1:ff00::9', 48));
+  assert.notEqual(ipKey('2001:db8:1::1', 48), ipKey('2001:db8:2::1', 48));
+  assert.equal(ipKey('1.2.3.4', 48), '1.2.3.4');
+  await withServer({ blockNames: new Set(['p0', 'q0', 'r0', 's0']) }, async (s) => {
+    const at = (net: string) => ({ 'x-forwarded-for': `2001:db8:1:${net}::1` });
+    const running = [
+      s.post({ packages: many(1) }, at('100')),
+      s.post({ packages: many(1, 'q') }, at('200')),
+      s.post({ packages: many(1, 'r') }, at('300')),
+      s.post({ packages: many(1, 's') }, at('400')),
+    ];
+    await until(() => s.factCalls.length === 4);
+    const fifth = await s.post({ packages: many(1, 't') }, at('500'));
+    assert.equal(fifth.status, 429);
+    assert.equal(await fifth.text(), '{"error":"too many requests in progress"}');
+    assert.equal(s.factCalls.length, 4, 'no lookup for the refused request');
+    // Another /48 is unaffected.
+    assert.equal((await s.post({ packages: many(1, 'u') }, { 'x-forwarded-for': '2001:db8:2:100::1' })).status, 200);
+    s.release();
+    for (const r of await Promise.all(running)) assert.equal(r.status, 200);
+    assert.equal((await s.post({ packages: many(1, 'v') }, at('500'))).status, 200);
+  });
+});
+
+test('R45: the server-wide budget of 20,000 uncached lookups per 10 minutes gives 503 once spent', async () => {
+  let t = 5_000_000;
+  await withServer({ now: () => t }, async (s) => {
+    for (let i = 0; i < 4; i++) assert.equal((await s.post({ packages: many(5000, `c${i}_`) }, { 'x-forwarded-for': `7.7.7.${i}` })).status, 200);
+    const before = s.factCalls.length;
+    const over = await s.post({ packages: many(1, 'late') }, { 'x-forwarded-for': '7.7.7.9' });
+    assert.equal(over.status, 503);
+    assert.equal(over.headers.get('retry-after'), '60');
+    assert.equal(await over.text(), '{"error":"server busy, try again later"}');
+    assert.equal(s.factCalls.length, before, 'no lookup after the refusal');
+    // Cached packages need no budget, and the window frees up with time.
+    t += 10 * 60_000 + 1;
+    assert.equal((await s.post({ packages: many(1, 'late') }, { 'x-forwarded-for': '7.7.7.9' })).status, 200);
+  });
+});
+
+test('R46: one request enqueues at most 500 not-ready names; the next poll enqueues more', async () => {
+  await withServer({}, async (s) => {
+    const items = many(1200);
+    const first = (await (await s.post({ packages: items })).json()) as Report;
+    assert.deepEqual(first.history, { status: 'pending', pendingPackages: 1200 });
+    assert.equal(s.enqueued.length, 1);
+    assert.deepEqual(s.enqueued[0], items.slice(0, 500).map((p) => p.name));
+    const second = (await (await s.post({ packages: items })).json()) as Report;
+    assert.deepEqual(second.history, { status: 'pending', pendingPackages: 1200 });
+    assert.deepEqual(s.enqueued[1], items.slice(500, 1000).map((p) => p.name));
+  });
+});
+
+test('R46: a rolling 24 h quota of 5,000 new names; once spent, names without history are unavailable, and it resets', async () => {
+  let t = 9_000_000;
+  await withServer({ now: () => t }, async (s) => {
+    const post = (prefix: string, i: number) => s.post({ packages: many(500, prefix) }, { 'x-forwarded-for': `6.6.6.${i}` });
+    for (let i = 0; i < 10; i++) {
+      const report = (await (await post(`d${i}_`, i)).json()) as Report;
+      assert.equal(report.history.status, 'pending', `request ${i}`);
+    }
+    assert.equal(s.enqueued.flat().length, 5000);
+    // Quota is spent: nothing new is enqueued and the names count as unavailable, not pending forever.
+    const spent = (await (await post('e_', 11)).json()) as Report;
+    assert.deepEqual(spent.history, { status: 'ready', signals: [], unavailablePackages: 500 });
+    assert.equal(s.enqueued.flat().length, 5000);
+    // Names charged earlier stay pending (they are in the backfill's hands) and may be enqueued again.
+    const again = (await (await post('d0_', 12)).json()) as Report;
+    assert.deepEqual(again.history, { status: 'pending', pendingPackages: 500 });
+    // After 24 h the quota is back.
+    t += 24 * 3_600_000 + 1;
+    const fresh = (await (await post('e_', 13)).json()) as Report;
+    assert.deepEqual(fresh.history, { status: 'pending', pendingPackages: 500 });
+    assert.equal(s.enqueued.at(-1)!.length, 500);
   });
 });
