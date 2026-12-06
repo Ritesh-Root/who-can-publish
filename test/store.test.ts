@@ -150,6 +150,11 @@ test("R44: the publishes hypertable uses 1-year chunks and the create stays re-r
   assert.match(sql, /create_hypertable\('publishes', by_range\('published_at', INTERVAL '1 year'\), if_not_exists => true\)/);
 });
 
+test('R49: schema indexes publishes by (name, published_at) for the history facts, and stays re-runnable', () => {
+  const sql = readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8');
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS publishes_name_time ON publishes \(name, published_at\);/);
+});
+
 test('C-M2: countSaved is one count query on packages with history, and returns a number', async () => {
   const f = fake();
   const seen: { text: string; values: unknown[] }[] = [];
@@ -160,5 +165,23 @@ test('C-M2: countSaved is one count query on packages with history, and returns 
   assert.match(seen[0]!.text, /SELECT count\(\*\) FROM packages WHERE name = ANY\(\$1(::text\[\])?\) AND history_at IS NOT NULL/);
   assert.deepEqual(seen[0]!.values, [['a', 'b']]);
   assert.equal(await createPgStore(URL_OK, f.make).countSaved([]), 0);
+  assert.equal(seen.length, 1, 'no query for an empty list');
+});
+
+test('R49: historyFacts is one parameterized query over two parallel arrays, and maps the columns', async () => {
+  const f = fake();
+  const seen: { text: string; values: unknown[] }[] = [];
+  const record = { name: 'a', version: '1.1.0', found: true, publisher: null, trusted: false, has_earlier: true, trusted_before: true, publisher_seen_before: false };
+  (f.pool as unknown as { query: unknown }).query = async (text: string, values: unknown[]) => (seen.push({ text, values }), { rows: [record] });
+  const store = createPgStore(URL_OK, f.make);
+  const out = await store.historyFacts([{ name: 'a', version: '1.1.0' }, { name: "b'; DROP TABLE x;--", version: '2.0.0' }]);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0]!.text, /unnest\(\$1::text\[\], \$2::text\[\]\)/);
+  assert.match(seen[0]!.text, /LEFT JOIN LATERAL/);
+  assert.match(seen[0]!.text, /history_at IS NOT NULL/);
+  assert.doesNotMatch(seen[0]!.text, /DROP TABLE/);
+  assert.deepEqual(seen[0]!.values, [['a', "b'; DROP TABLE x;--"], ['1.1.0', '2.0.0']]);
+  assert.deepEqual(out, [{ name: 'a', version: '1.1.0', found: true, publisher: null, trusted: false, hasEarlier: true, trustedBefore: true, publisherSeenBefore: false }]);
+  assert.deepEqual(await store.historyFacts([]), []);
   assert.equal(seen.length, 1, 'no query for an empty list');
 });

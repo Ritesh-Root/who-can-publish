@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS publishes (
 
 SELECT create_hypertable('publishes', by_range('published_at', INTERVAL '1 year'), if_not_exists => true);
 
+-- Serves the "earlier rows of this name" lookups behind store.historyFacts as a range scan.
+CREATE INDEX IF NOT EXISTS publishes_name_time ON publishes (name, published_at);
+
 CREATE MATERIALIZED VIEW IF NOT EXISTS trusted_weekly
 WITH (timescaledb.continuous) AS
 SELECT

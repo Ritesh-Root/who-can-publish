@@ -1,4 +1,4 @@
-import type { HistorySignal, PublishRow } from './types.ts';
+import type { HistoryFact, HistorySignal, PublishRow } from './types.ts';
 
 type Obj = Record<string, unknown>;
 
@@ -87,6 +87,23 @@ export function historySignalsMany(locked: Locked[], rows: PublishRow[]): Histor
     });
   }
   return out;
+}
+
+/**
+ * The same signals as `historySignalsMany`, from per-version facts the database already computed, so no history
+ * rows cross the network. Aligned with `locked`; a version with no fact, or a fact that was not found, gives [].
+ */
+export function signalsFromFacts(locked: Locked[], facts: HistoryFact[]): HistorySignal[][] {
+  const byKey = new Map(facts.map((f) => [`${f.name}\0${f.version}`, f]));
+  return locked.map((l) => {
+    const f = byKey.get(`${l.name}\0${l.version}`);
+    if (!f || !f.found || !f.hasEarlier || f.trusted) return []; // both signals need an untrusted locked row that is not the first
+    const signal = (kind: HistorySignal['kind']): HistorySignal => ({ kind, name: l.name, version: l.version, publisher: f.publisher });
+    const found: HistorySignal[] = [];
+    if (f.trustedBefore) found.push(signal('trust-downgrade'));
+    if (f.publisher !== null && !f.publisherSeenBefore) found.push(signal('first-time-publisher'));
+    return found;
+  });
 }
 
 export function historySignals(locked: Locked, rows: PublishRow[]): HistorySignal[] {

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { publishRows, historySignals, historySignalsMany } from '../src/core/history.ts';
+import { publishRows, historySignals, historySignalsMany, signalsFromFacts } from '../src/core/history.ts';
+import { factsFromRows } from './facts-helper.ts';
 import type { PublishRow } from '../src/core/types.ts';
 
 const packument: unknown = JSON.parse(
@@ -165,4 +166,49 @@ test('S-H1: 5,000 locked versions of one name against 5,000 stored rows take und
   assert.equal(out.length, 5000);
   assert.ok(out.some((s) => s.length > 0));
   assert.ok(ms < 200, `took ${ms.toFixed(0)} ms`);
+});
+
+test('R49: signalsFromFacts matches historySignalsMany on every case the signals have', () => {
+  const t = (day: number) => `2024-01-${String(day).padStart(2, '0')}T00:00:00.000Z`;
+  const byName = new Map<string, PublishRow[]>([
+    // trusted -> untrusted downgrade (1.1.0), new publisher (1.2.0), known publisher (1.3.0), trusted first-timer (1.4.0 -> [])
+    ['p', [
+      row('1.0.0', t(1), 'alice', true), row('1.1.0', t(2), 'alice', false), row('1.2.0', t(3), 'mallory', false),
+      row('1.3.0', t(4), 'mallory', false), row('1.4.0', t(5), 'GitHub Actions', true),
+    ]],
+    // tied timestamps: 2.0.1 sorts after 2.0.0 by version, so it has an earlier row
+    ['tie', [row('2.0.0', t(1), 'a', true), row('2.0.1', t(1), 'b', false)]],
+    // a duplicated version: the first occurrence counts, the later (trusted, other publisher) one is ignored
+    ['dup', [row('1.0.0', t(1), 'a', true), row('1.1.0', t(2), 'b', false), row('1.1.0', t(3), 'c', true)]],
+    // null publishers never count as a new publisher
+    ['nul', [row('1.0.0', t(1), null, false), row('1.1.0', t(2), null, false), row('1.2.0', t(3), 'z', false)]],
+    ['empty', []],
+  ].map(([n, rows]) => [n as string, (rows as PublishRow[]).map((r) => ({ ...r, name: n as string }))]));
+  const sorted = [...byName.values()].flatMap((rows) => [...rows].sort((a, b) => a.publishedAt.localeCompare(b.publishedAt) || a.version.localeCompare(b.version)));
+  const locked = [
+    ...['1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '9.9.9'].map((version) => ({ name: 'p', version })),
+    ...['2.0.0', '2.0.1'].map((version) => ({ name: 'tie', version })),
+    ...['1.0.0', '1.1.0'].map((version) => ({ name: 'dup', version })),
+    ...['1.0.0', '1.1.0', '1.2.0'].map((version) => ({ name: 'nul', version })),
+    { name: 'empty', version: '1.0.0' },
+    { name: 'no-history', version: '1.0.0' },
+    { name: 'p', version: '1.1.0' }, // asked twice
+  ];
+  const facts = factsFromRows(locked, byName);
+  const fromFacts = signalsFromFacts(locked, facts);
+  assert.deepEqual(fromFacts, historySignalsMany(locked, sorted));
+  const kinds = fromFacts.flat().map((s) => `${s.name}@${s.version}:${s.kind}`).sort();
+  assert.deepEqual(kinds, [
+    'nul@1.2.0:first-time-publisher',
+    'p@1.1.0:trust-downgrade', 'p@1.1.0:trust-downgrade',
+    'p@1.2.0:first-time-publisher', 'p@1.2.0:trust-downgrade', 'p@1.3.0:trust-downgrade',
+    'tie@2.0.1:first-time-publisher', 'tie@2.0.1:trust-downgrade',
+    'dup@1.1.0:first-time-publisher', 'dup@1.1.0:trust-downgrade',
+  ].sort());
+});
+
+test('R49: signalsFromFacts gives [] for a locked version with no fact or a fact that was not found', () => {
+  const locked = [{ name: 'a', version: '1.0.0' }, { name: 'b', version: '1.0.0' }];
+  const miss = { name: 'b', version: '1.0.0', found: false, publisher: null, trusted: false, hasEarlier: false, trustedBefore: false, publisherSeenBefore: false };
+  assert.deepEqual(signalsFromFacts(locked, [miss]), [[], []]);
 });

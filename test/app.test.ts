@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { clientIp, createHandler, ipKey } from '../src/server/app.ts';
 import { historySignals } from '../src/core/history.ts';
+import { factsFromRows } from './facts-helper.ts';
 import type { Facts } from '../src/core/facts.ts';
 import type { Store, TrendPoint } from '../src/server/store.ts';
 import type { createBackfill } from '../src/server/backfill.ts';
@@ -30,8 +31,8 @@ type Opts = {
   history?: Map<string, PublishRow[]>;
   unavailable?: Set<string>;
   historyThrows?: boolean;
-  historyDelayMs?: number; // every store.history call resolves this much later
-  historyFailOnCall?: number; // 1-based: that store.history call throws
+  historyDelayMs?: number; // every store.historyFacts call resolves this much later
+  historyFailOnCall?: number; // 1-based: that store.historyFacts call throws
   unavailableThrows?: boolean;
   trend?: TrendPoint[];
   trendThrows?: boolean;
@@ -54,6 +55,7 @@ async function start(o: Opts = {}) {
   const factCalls: string[] = [];
   const enqueued: string[][] = [];
   const historyCalls: string[][] = [];
+  const historyPairs: string[][] = [];
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   let trendCalls = 0;
@@ -86,13 +88,15 @@ async function start(o: Opts = {}) {
     },
   };
   const store: Store = {
-    async history(names) {
-      historyCalls.push([...names]);
+    async historyFacts(pairs) {
+      const names = [...new Set(pairs.map((p) => p.name))];
+      historyCalls.push(names);
+      historyPairs.push(pairs.map((p) => `${p.name}@${p.version}`));
       if (o.historyFailOnCall === historyCalls.length) throw new Error('db down secret-host');
       if (o.hang) return never();
       if (o.historyDelayMs) await new Promise((r) => setTimeout(r, o.historyDelayMs));
       if (o.historyThrows) throw new Error('db down secret-host');
-      return new Map([...(o.history ?? new Map())].filter(([n]) => names.includes(n)));
+      return factsFromRows(pairs, new Map([...(o.history ?? new Map())].filter(([n]) => names.includes(n))));
     },
     async unavailable(names) {
       if (o.hang) return never();
@@ -118,7 +122,7 @@ async function start(o: Opts = {}) {
   allowedHosts.push(`127.0.0.1:${port}`);
   const url = `http://127.0.0.1:${port}`;
   return {
-    url, port, factCalls, enqueued, historyCalls, release, trendCalls: () => trendCalls,
+    url, port, factCalls, enqueued, historyCalls, historyPairs, release, trendCalls: () => trendCalls,
     close: () => new Promise<void>((r) => (server.closeAllConnections(), server.close(() => r()))),
     post: (body: unknown, headers: Record<string, string> = {}) =>
       fetch(`${url}/api/report`, {
@@ -221,7 +225,7 @@ test('R22: unavailable names are not enqueued, never block readiness and give no
   });
 });
 
-test('R23: store.history or store.unavailable throwing gives history unavailable, still 200, nothing enqueued, no details', async () => {
+test('R23: store.historyFacts or store.unavailable throwing gives history unavailable, still 200, nothing enqueued, no details', async () => {
   for (const o of [{ historyThrows: true }, { unavailableThrows: true }]) {
     await withServer(o, async (s) => {
       const res = await s.post({ packages: PKGS });
@@ -887,6 +891,8 @@ test('R44: history is read in batches of 250 names and the report is unchanged',
     const report = (await res.json()) as Report;
     assert.deepEqual(s.historyCalls.map((c) => c.length), [250, 250, 100]);
     assert.deepEqual(s.historyCalls.flat(), items.map((p) => p.name));
+    // R49: the store is asked for each locked (name, version), never for whole histories.
+    assert.deepEqual(s.historyPairs.flat(), items.map((p) => `${p.name}@${p.version}`));
     const expected = items.flatMap((p) => historySignals(p, twoRows(p.name)));
     assert.equal(expected.length, 1200);
     assert.deepEqual(report.history, { status: 'ready', signals: expected });
