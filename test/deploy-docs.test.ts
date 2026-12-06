@@ -82,3 +82,12 @@ test('deploy files: nginx limit log levels, sshd expectations, backfill concurre
   assert.ok(doc.includes('`client: <address>`'), 'privacy section says what the error log can hold');
   assert.match(read('.github/workflows/ci.yml'), /^\s*- run: npm ci --ignore-scripts$/m);
 });
+
+test('every apt-get line in a doc heredoc is non-interactive and cannot read the rest of the script from stdin', () => {
+  const lines = doc.split('\n').filter((l) => /\bapt-get\b/.test(l) && !l.startsWith('`'));
+  assert.ok(lines.length >= 2);
+  for (const l of lines) {
+    assert.match(l, /^DEBIAN_FRONTEND=noninteractive apt-get /, l);
+    assert.match(l, / <\/dev\/null$/, l);
+  }
+});

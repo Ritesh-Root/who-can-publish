@@ -30,6 +30,7 @@ type Opts = {
   history?: Map<string, PublishRow[]>;
   unavailable?: Set<string>;
   historyThrows?: boolean;
+  historyDelayMs?: number; // every store.history call resolves this much later
   historyFailOnCall?: number; // 1-based: that store.history call throws
   unavailableThrows?: boolean;
   trend?: TrendPoint[];
@@ -89,6 +90,7 @@ async function start(o: Opts = {}) {
       historyCalls.push([...names]);
       if (o.historyFailOnCall === historyCalls.length) throw new Error('db down secret-host');
       if (o.hang) return never();
+      if (o.historyDelayMs) await new Promise((r) => setTimeout(r, o.historyDelayMs));
       if (o.historyThrows) throw new Error('db down secret-host');
       return new Map([...(o.history ?? new Map())].filter(([n]) => names.includes(n)));
     },
@@ -1010,5 +1012,62 @@ test('R48: names the registry does not know (404) are never charged to the quota
       assert.deepEqual(r.history, { status: 'pending', pendingPackages: 500 }, `request ${i}`);
     }
     assert.equal(s.enqueued.flat().length, 1500);
+  });
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const abortable = (s: { url: string }, body: unknown, headers: Record<string, string>) => {
+  const ac = new AbortController();
+  const done = fetch(`${s.url}/api/report`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal: ac.signal,
+  }).then((r) => r.status, () => 'aborted');
+  return { ac, done };
+};
+
+test('history phase: a client that disconnects stops further store calls, enqueue and quota charges, and frees its slots', async () => {
+  await withServer({ historyDelayMs: 150 }, async (s) => {
+    const h = { 'x-forwarded-for': '3.3.3.3' };
+    const items = many(600); // three batches of names
+    const first = abortable(s, { packages: items }, h);
+    const second = abortable(s, { packages: items }, h); // the client's second slot
+    await until(() => s.historyCalls.length === 2); // both are inside their first batch
+    first.ac.abort();
+    second.ac.abort();
+    assert.equal(await first.done, 'aborted');
+    await sleep(500); // longer than every remaining batch would take
+    assert.equal(s.historyCalls.length, 2, 'no further store calls after the disconnect');
+    assert.deepEqual(s.enqueued, [], 'nothing enqueued for a client that left');
+    // Slots are free: two new requests from the same client run (a leaked slot would give 429)...
+    const live = [s.post({ packages: many(500, 'a_') }, h), s.post({ packages: many(500, 'b_') }, h)];
+    for (const r of await Promise.all(live)) assert.equal(r.status, 200);
+    // ...and the quota was not charged by the aborted requests: the client still has its full 1,500 names (1,000 used here).
+    const third = (await (await s.post({ packages: many(500, 'c_') }, h)).json()) as Report;
+    assert.deepEqual(third.history, { status: 'pending', pendingPackages: 500 });
+    assert.equal(s.enqueued.flat().length, 1500);
+  });
+});
+
+test('history phase: a disconnect after the first batch stops before the next batch', async () => {
+  await withServer({ historyDelayMs: 100 }, async (s) => {
+    const req = abortable(s, { packages: many(600) }, { 'x-forwarded-for': '3.3.3.4' });
+    await until(() => s.historyCalls.length === 2); // first batch done, second in flight
+    req.ac.abort();
+    assert.equal(await req.done, 'aborted');
+    await sleep(400);
+    assert.equal(s.historyCalls.length, 2);
+    assert.deepEqual(s.enqueued, []);
+  });
+});
+
+test('history phase: the deadline stops the batches, reports history unavailable and enqueues nothing', async () => {
+  await withServer({ historyDelayMs: 150, deadlineMs: 100 }, async (s) => {
+    const res = await s.post({ packages: many(600) });
+    assert.equal(res.status, 200);
+    assert.deepEqual(((await res.json()) as Report).history, { status: 'unavailable' });
+    await sleep(500);
+    assert.equal(s.historyCalls.length, 1, 'no batch starts after the deadline');
+    assert.deepEqual(s.enqueued, []);
+    // The slot came back too.
+    assert.equal((await s.post({ packages: many(1, 'z') })).status, 200);
   });
 });

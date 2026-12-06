@@ -32,8 +32,8 @@ export VM_IP=__VM_IP__ HOST=__HOST__ OWNER_IP=__OWNER_IP__
 bash <<'EOF'
 set -euo pipefail
 case "$OWNER_IP" in ""|__*) echo "OWNER_IP is empty or still a placeholder" >&2; exit 1 ;; esac
-apt-get update
-apt-get install -y nginx certbot rsync gnupg ufw
+DEBIAN_FRONTEND=noninteractive apt-get update </dev/null
+DEBIAN_FRONTEND=noninteractive apt-get install -y nginx certbot rsync gnupg ufw </dev/null
 ufw --force reset
 ufw default deny incoming
 ufw default allow outgoing
