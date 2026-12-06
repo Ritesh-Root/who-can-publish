@@ -1,8 +1,10 @@
+import { readLimited } from './limited.ts';
 import type { VersionFacts } from './types.ts';
 import { encodeName, isValidName, isValidVersion } from './validate.ts';
 
 const REGISTRY = 'https://registry.npmjs.org';
 const TIMEOUT_MS = 15_000;
+const MAX_BYTES = 2 * 1024 * 1024; // a version document or a collaborator list is far smaller
 const INSTALL_HOOKS = ['preinstall', 'install', 'postinstall'];
 
 export interface Facts {
@@ -26,6 +28,7 @@ export function registryFacts(opts: { fetch?: typeof fetch; userAgent: string; r
         const res = await doFetch(url, {
           headers: { 'user-agent': opts.userAgent, accept: 'application/json' },
           signal: AbortSignal.timeout(TIMEOUT_MS),
+          redirect: 'error',
         });
         if (res.status === 404) return 'not-found';
         if (res.status === 429 || res.status >= 500) {
@@ -33,7 +36,9 @@ export function registryFacts(opts: { fetch?: typeof fetch; userAgent: string; r
           continue;
         }
         if (!res.ok) return 'failed';
-        return { body: await res.json() };
+        const text = await readLimited(res, MAX_BYTES);
+        if (text === null) return 'failed'; // over the cap: final, a retry would read the same body
+        return { body: JSON.parse(text) as unknown };
       } catch (err) {
         // A malformed body is final; network errors and timeouts get the retry.
         if (err instanceof SyntaxError) return 'failed';

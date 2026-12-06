@@ -976,3 +976,38 @@ test('R46: a rolling 24 h quota of 5,000 new names; once spent, names without hi
     assert.equal(s.enqueued.at(-1)!.length, 500);
   });
 });
+
+test('R48: one client spending its 1,500 daily names does not block a second client; same /48 shares one quota', async () => {
+  await withServer({}, async (s) => {
+    const a = { 'x-forwarded-for': '2001:db8:1:100::1' };
+    const post = (prefix: string, h: Record<string, string>) => s.post({ packages: many(500, prefix) }, h).then((r) => r.json() as Promise<Report>);
+    for (let i = 0; i < 3; i++) assert.equal((await post(`a${i}_`, a)).history.status, 'pending', `request ${i}`);
+    assert.equal(s.enqueued.flat().length, 1500);
+    // A is over its quota: its unstored names are unavailable, never pending and never clean.
+    assert.deepEqual((await post('a3_', a)).history, { status: 'ready', signals: [], unavailablePackages: 500 });
+    // Another /56 of the same /48 shares A's quota.
+    assert.deepEqual((await post('a4_', { 'x-forwarded-for': '2001:db8:1:200::1' })).history, { status: 'ready', signals: [], unavailablePackages: 500 });
+    assert.equal(s.enqueued.flat().length, 1500);
+    // A second client (another /48, and an IPv4 one) is unaffected and still enqueues.
+    assert.deepEqual((await post('b_', { 'x-forwarded-for': '2001:db8:2::1' })).history, { status: 'pending', pendingPackages: 500 });
+    assert.deepEqual((await post('c_', { 'x-forwarded-for': '5.5.5.5' })).history, { status: 'pending', pendingPackages: 500 });
+    assert.equal(s.enqueued.flat().length, 2500);
+    assert.deepEqual(s.enqueued.at(-1), many(500, 'c_').map((p) => p.name));
+  });
+});
+
+test('R48: names the registry does not know (404) are never charged to the quota', async () => {
+  const gone = many(1500, 'nf');
+  await withServer({ notFound: new Set(gone.map((p) => p.name)) }, async (s) => {
+    const h = { 'x-forwarded-for': '4.4.4.4' };
+    const dropped = (await (await s.post({ packages: gone }, h)).json()) as Report;
+    assert.equal(dropped.totals.notFound, 1500);
+    assert.deepEqual(s.enqueued, []);
+    // The full 1,500 is still available for names that exist.
+    for (let i = 0; i < 3; i++) {
+      const r = (await (await s.post({ packages: many(500, `ok${i}_`) }, h)).json()) as Report;
+      assert.deepEqual(r.history, { status: 'pending', pendingPackages: 500 }, `request ${i}`);
+    }
+    assert.equal(s.enqueued.flat().length, 1500);
+  });
+});

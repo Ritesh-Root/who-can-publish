@@ -45,7 +45,8 @@ const MAX_REPORTS_PER_48 = 4; // per IPv6 /48
 const MAX_VERSIONS_PER_NAME = 50;
 const HISTORY_BATCH_NAMES = 250;
 const MAX_ENQUEUE_PER_REQUEST = 500;
-const DAILY_ENQUEUE_QUOTA = 5000; // newly enqueued names per rolling day, all clients together
+const DAILY_ENQUEUE_QUOTA = 5000; // newly enqueued names per rolling day, all clients together: the storage ceiling
+const CLIENT_ENQUEUE_QUOTA = 1500; // the same, per client (IPv4 address or IPv6 /48), so one client cannot spend the shared quota
 const DAY_MS = 86_400_000;
 const DEFAULT_DEADLINE_MS = 45_000;
 const DEFAULT_STORE_TIMEOUT_MS = 5000;
@@ -219,7 +220,8 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
   const hits = new Map<string, { start: number; count: number }>();
   const spent = new Map<string, { t: number; n: number }[]>(); // uncached lookups charged per client
   let globalSpent: { t: number; n: number }[] = []; // same, all clients, in 10 s buckets so it stays tiny
-  const chargedNames = new Map<string, number>(); // name -> when it was first enqueued; the rolling daily quota
+  const chargedNames = new Map<string, { at: number; client: string }>(); // name -> first enqueue; the rolling daily quotas
+  const chargedPerClient = new Map<string, number>(); // client (/48 key) -> names it has charged in the window
   let lastPrune = now();
   // Both maps are swept once a minute and capped, oldest first, so they stay bounded.
   function prune(t: number): void {
@@ -299,7 +301,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
   // A package is ready when the store holds rows for its name that include the locked version.
   // Anything else is pending and its name is queued; failure to ask the store means unavailable.
   // The store is read in batches of names and each batch's rows are dropped after its signals are computed.
-  async function historyFor(requested: number, packages: PackageRow[]): Promise<HistoryState> {
+  async function historyFor(requested: number, packages: PackageRow[], quotaClient: string): Promise<HistoryState> {
     // Every lookup failed: nothing to judge, so never claim "ready with no signals".
     if (packages.length === 0) return requested > 0 ? { status: 'unavailable' } : { status: 'ready', signals: [] };
     const byName = new Map<string, number[]>(); // name -> indexes into `packages`, in first-seen order
@@ -339,7 +341,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
 
     const pendingNames = new Set<string>();
     packages.forEach((p, i) => results[i] === 'pending' && pendingNames.add(p.name));
-    const { enqueue, unavailableNames } = planBackfill([...pendingNames]);
+    const { enqueue, unavailableNames } = planBackfill([...pendingNames], quotaClient);
     if (enqueue.length > 0) backfill.enqueue(enqueue);
 
     const signals: HistorySignal[] = [];
@@ -357,21 +359,26 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
   // Decides which not-ready names go to the backfill. At most 500 per request, and at most 5,000 newly enqueued
   // names per rolling day across all clients. Names over the cap stay pending (the next poll continues); new names
   // with no quota left are reported unavailable. Names enqueued earlier today cost no quota and are passed on again
-  // after the new ones, so a name whose fetch failed is retried.
-  function planBackfill(pendingNames: string[]): { enqueue: string[]; unavailableNames: Set<string> } {
+  // after the new ones, so a name whose fetch failed is retried. A client over its own quota (or the global one)
+  // gets "unavailable" for its new names; other clients keep their own quota.
+  function planBackfill(pendingNames: string[], client: string): { enqueue: string[]; unavailableNames: Set<string> } {
     const t = now();
-    for (const [name, at] of chargedNames) {
-      if (t - at < DAY_MS) break; // insertion order is time order
+    for (const [name, c] of chargedNames) {
+      if (t - c.at < DAY_MS) break; // insertion order is time order
       chargedNames.delete(name);
+      const left = (chargedPerClient.get(c.client) ?? 1) - 1;
+      if (left > 0) chargedPerClient.set(c.client, left);
+      else chargedPerClient.delete(c.client);
     }
     const enqueue: string[] = [];
     const unavailableNames = new Set<string>();
     const seen: string[] = [];
     for (const name of pendingNames) {
       if (chargedNames.has(name)) seen.push(name);
-      else if (chargedNames.size >= DAILY_ENQUEUE_QUOTA) unavailableNames.add(name);
+      else if (chargedNames.size >= DAILY_ENQUEUE_QUOTA || (chargedPerClient.get(client) ?? 0) >= CLIENT_ENQUEUE_QUOTA) unavailableNames.add(name);
       else if (enqueue.length < MAX_ENQUEUE_PER_REQUEST) {
-        chargedNames.set(name, t);
+        chargedNames.set(name, { at: t, client });
+        chargedPerClient.set(client, (chargedPerClient.get(client) ?? 0) + 1);
         enqueue.push(name);
       }
     }
@@ -464,7 +471,7 @@ export function createHandler(deps: Deps): (req: IncomingMessage, res: ServerRes
       // The page only sends packages, so lockfile-level counts are zero here; it overlays its own.
       const parsed = { packages: locked, skipped: { nonRegistry: 0, bundled: 0, invalid: 0 }, mismatched: 0 };
       const base = buildReport({ parsed, versions, collaborators, history: { status: 'unavailable' } });
-      const history = await historyFor(locked.length, base.packages);
+      const history = await historyFor(locked.length, base.packages, key48); // base.packages holds only names the registry found, so 404s are never charged
       sendJson(res, 200, { ...base, history });
     } finally {
       abort.abort(); // stops any worker still queued, e.g. after a lookup threw

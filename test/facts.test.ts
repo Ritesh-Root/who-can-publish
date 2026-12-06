@@ -7,12 +7,12 @@ import { registryFacts } from '../src/core/facts.ts';
 const fixture = (name: string): string => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 const UA = 'who-can-publish/0.1.0 (+https://github.com/example/who-can-publish)';
 
-type Call = { url: string; headers: Headers };
+type Call = { url: string; headers: Headers; redirect: RequestRedirect | undefined };
 // Fake fetch: replies come from the queue in order; the last reply repeats.
 function fakeFetch(replies: Array<Response | Error>) {
   const calls: Call[] = [];
   const impl = (async (input: string | URL | Request, init?: RequestInit) => {
-    calls.push({ url: String(input), headers: new Headers(init?.headers) });
+    calls.push({ url: String(input), headers: new Headers(init?.headers), redirect: init?.redirect });
     const reply = replies[Math.min(calls.length - 1, replies.length - 1)]!;
     if (reply instanceof Error) throw reply;
     return reply.clone();
@@ -169,4 +169,33 @@ test('invalid names and versions fail without calling fetch', async () => {
   assert.equal(await facts.version('left-padder', 'latest'), 'failed');
   assert.equal(await facts.collaborators('../x'), 'failed');
   assert.equal(calls.length, 0);
+});
+
+test('S-M2: requests refuse redirects', async () => {
+  const { calls, facts } = make([json(fixture('manifest-trusted.json')), json('{"alice":"write"}')]);
+  await facts.version('@babel/core', '7.0.0');
+  await facts.collaborators('left-pad');
+  assert.deepEqual(calls.map((c) => c.redirect), ['error', 'error']);
+});
+
+// A fresh Response per call: cancelling one half of a cloned (tee'd) body waits for the other half, which a fake never reads.
+const fresh = (make: () => Response) => {
+  let calls = 0;
+  const impl = (async () => (calls++, make())) as typeof fetch;
+  return { facts: registryFacts({ fetch: impl, userAgent: UA, retryDelayMs: 0 }), calls: () => calls };
+};
+
+test('S-M2: a version or collaborator body over 2 MB is failed, without a retry', async () => {
+  const big = `{"pad":"${'x'.repeat(2 * 1024 * 1024)}"}`;
+  const v = fresh(() => json(big));
+  assert.equal(await v.facts.version('left-pad', '1.0.0'), 'failed');
+  assert.equal(v.calls(), 1);
+  const c = fresh(() => json(big));
+  assert.equal(await c.facts.collaborators('left-pad'), 'failed');
+  assert.equal(c.calls(), 1);
+  // A declared length over the cap is refused too, and a body just under it still parses.
+  const declared = fresh(() => new Response('{}', { headers: { 'content-length': String(2 * 1024 * 1024 + 1) } }));
+  assert.equal(await declared.facts.collaborators('left-pad'), 'failed');
+  const small = fresh(() => json(`{"a":"${'x'.repeat(1024 * 1024)}"}`));
+  assert.deepEqual(await small.facts.collaborators('left-pad'), ['a']);
 });
