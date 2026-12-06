@@ -38,20 +38,57 @@ export function publishRows(packument: unknown): PublishRow[] {
   return rows;
 }
 
-export function historySignals(locked: { name: string; version: string }, rows: PublishRow[]): HistorySignal[] {
-  // Array.prototype.sort is stable, so equal timestamps keep input order.
-  const pkg = rows
-    .filter((r) => r.name === locked.name)
-    .sort((a, b) => Date.parse(a.publishedAt) - Date.parse(b.publishedAt));
-  const idx = pkg.findIndex((r) => r.version === locked.version);
-  if (idx <= 0) return [];
+type Locked = { name: string; version: string };
 
-  const row = pkg[idx]!;
-  const earlier = pkg.slice(0, idx);
-  const out: HistorySignal[] = [];
-  const signal = (kind: HistorySignal['kind']): HistorySignal => ({ kind, name: row.name, version: row.version, publisher: row.publisher });
-
-  if (!row.trusted && earlier.some((r) => r.trusted)) out.push(signal('trust-downgrade'));
-  if (row.publisher !== null && !earlier.some((r) => r.publisher === row.publisher)) out.push(signal('first-time-publisher'));
+/**
+ * Signals for many locked versions at once, aligned with `locked`. Each name's rows are sorted once (dates parsed
+ * once) and walked with running "any trusted so far" and "publishers seen so far" state, so the cost is
+ * O(R log R + P) instead of a sort per locked version.
+ */
+export function historySignalsMany(locked: Locked[], rows: PublishRow[]): HistorySignal[][] {
+  const out: HistorySignal[][] = locked.map(() => []);
+  const wanted = new Map<string, Map<string, number[]>>(); // name -> version -> indexes into `locked`
+  locked.forEach((l, i) => {
+    const versions = wanted.get(l.name) ?? new Map<string, number[]>();
+    wanted.set(l.name, versions);
+    const at = versions.get(l.version) ?? [];
+    versions.set(l.version, at);
+    at.push(i);
+  });
+  const byName = new Map<string, { row: PublishRow; t: number }[]>();
+  for (const row of rows) {
+    if (!wanted.has(row.name)) continue;
+    const list = byName.get(row.name) ?? [];
+    byName.set(row.name, list);
+    list.push({ row, t: Date.parse(row.publishedAt) });
+  }
+  for (const [name, list] of byName) {
+    // Array.prototype.sort is stable, so equal timestamps keep input order.
+    list.sort((a, b) => a.t - b.t);
+    const versions = wanted.get(name)!;
+    const answered = new Set<string>(); // the first row of a version is the one that counts
+    const publishers = new Set<string>();
+    let anyTrusted = false;
+    list.forEach(({ row }, idx) => {
+      const asked = versions.get(row.version);
+      if (asked && !answered.has(row.version)) {
+        answered.add(row.version);
+        if (idx > 0) {
+          const signal = (kind: HistorySignal['kind']): HistorySignal => ({ kind, name: row.name, version: row.version, publisher: row.publisher });
+          const found: HistorySignal[] = [];
+          if (!row.trusted && anyTrusted) found.push(signal('trust-downgrade'));
+          // A trusted publish is judged by trust, not by who signed it: its publisher is a workflow, not an account.
+          if (!row.trusted && row.publisher !== null && !publishers.has(row.publisher)) found.push(signal('first-time-publisher'));
+          for (const i of asked) out[i] = [...found];
+        }
+      }
+      if (row.trusted) anyTrusted = true;
+      if (row.publisher !== null) publishers.add(row.publisher);
+    });
+  }
   return out;
+}
+
+export function historySignals(locked: Locked, rows: PublishRow[]): HistorySignal[] {
+  return historySignalsMany([locked], rows)[0]!;
 }

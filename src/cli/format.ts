@@ -14,7 +14,7 @@ export function formatReport(report: Report, opts: { color: boolean }): string {
   const lines: string[] = [];
   const add = (line = ''): void => void lines.push(line);
 
-  add(paint('bold', `${totals.accounts} npm accounts can publish code into this app`));
+  add(paint('bold', `${totals.accounts} npm ${plural(totals.accounts, 'account', 'accounts')} can publish code into this app`));
   add(`  across ${totals.packages} locked package versions (${totals.botAccounts} bot ${plural(totals.botAccounts, 'account', 'accounts')})`);
   add(`  most packages one account can publish: ${concentration.maxPackagesPerAccount}; accounts that can publish 10 or more: ${concentration.accountsWith10Plus}`);
   add();
@@ -64,9 +64,16 @@ export function formatReport(report: Report, opts: { color: boolean }): string {
     const n = totals.mismatched;
     add(paint('red', `Warning: ${n} mismatched lockfile ${plural(n, 'entry names', 'entries name')} a different package or version than the ${plural(n, 'tarball it resolves', 'tarballs they resolve')} to`));
   }
-  if (skipped.length || totals.failed > 0 || totals.notFound > 0 || totals.mismatched > 0) add();
+  if (totals.unresolved > 0) {
+    const n = totals.unresolved;
+    add(paint('yellow', `Warning: ${n} lockfile ${plural(n, 'entry has', 'entries have')} no resolved URL; ${plural(n, 'this name was', 'these names were')} looked up on the public npm registry. Check that none is a private package.`));
+  }
+  if (skipped.length || totals.failed > 0 || totals.notFound > 0 || totals.mismatched > 0 || totals.unresolved > 0) add();
 
   add(paint('bold', 'What you can do'));
-  for (const f of report.fixes) add(`  ${f.title}: ${f.docsUrl}`);
+  for (const f of report.fixes) {
+    add(`  ${f.title}: ${f.docsUrl}`);
+    if (f.setting) add(`    setting: ${clean(f.setting)}`);
+  }
   return `${lines.join('\n')}\n`;
 }

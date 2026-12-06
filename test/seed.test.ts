@@ -143,11 +143,33 @@ test('more than one slice: every slice is followed by idle and no name is droppe
   assert.ok(h.events.indexOf('refresh') > h.events.lastIndexOf('idle'));
 });
 
-test('saved is counted after the final idle and before refresh', async () => {
+test('C-M2: refresh runs first, then saved is counted, both after the final idle', async () => {
   const h = harness(okLock);
   await runSeed(h.deps);
-  assert.ok(h.events.indexOf('idle') < h.events.indexOf('saved'));
-  assert.ok(h.events.indexOf('saved') < h.events.indexOf('refresh'));
+  assert.ok(h.events.lastIndexOf('idle') < h.events.indexOf('refresh'));
+  assert.ok(h.events.indexOf('refresh') < h.events.indexOf('saved'));
+});
+
+test('C-M2: a failed count does not hide a successful refresh: known counts are logged and the seed resolves', async () => {
+  const h = harness(okLock);
+  h.deps.saved = async () => {
+    throw new Error('count timed out: secret-host');
+  };
+  const result = await runSeed(h.deps);
+  assert.deepEqual(result, { templates: 3, failed: 0, enqueued: 4, saved: null });
+  assert.ok(h.events.includes('refresh'));
+  const out = h.lines.join('\n');
+  assert.match(out, /templates 3, failed 0, enqueued 4, saved unknown/);
+  assert.ok(!out.includes('secret-host'));
+});
+
+test('C-M2: when the refresh fails the count is still logged and the seed rejects', async () => {
+  const h = harness(okLock);
+  h.deps.refresh = async () => {
+    throw new Error('db down');
+  };
+  await assert.rejects(runSeed(h.deps), /db down/);
+  assert.match(h.lines.join('\n'), /enqueued 4, saved 3/);
 });
 
 test('npmLockfile: pinned argv, no shell, minimal env, temp dir removed', async () => {

@@ -44,6 +44,7 @@ export function parseLockfile(text: string): ParsedLockfile {
   const seen = new Set<string>();
   const skipped = { nonRegistry: 0, bundled: 0, invalid: 0 };
   let mismatched = 0;
+  let unresolved = 0; // kept entries with no `resolved`: their claimed name is looked up on the public registry
 
   for (const [path, entry] of Object.entries(root.packages)) {
     // workspace sources and the root entry live outside node_modules and are not installed packages
@@ -93,7 +94,8 @@ export function parseLockfile(text: string): ParsedLockfile {
     const key = `${name}@${version}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    if (entry.resolved === undefined) unresolved++;
     packages.push({ name, version, hasInstallScript: entry.hasInstallScript === true });
   }
-  return { packages, skipped, mismatched };
+  return { packages, skipped, mismatched, unresolved };
 }

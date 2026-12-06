@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Facts } from '../src/core/facts.ts';
@@ -100,7 +100,7 @@ test('--json prints parseable JSON whose totals match', async () => {
 test('text output starts with the accounts headline', async () => {
   const h = harness({ 'package-lock.json': basic });
   await run([], h.io);
-  assert.match(h.out(), /^4 npm accounts can publish code into this app/);
+  assert.match(h.out(), /^4 npm accounts? can publish code into this app/);
 });
 
 test('text output reports trusted publishing, install scripts and the history line', async () => {
@@ -166,7 +166,7 @@ test('a file over 10 MB exits 2 with "larger than 10 MB"', async () => {
 test('an empty lockfile exits 0 with 0 npm accounts', async () => {
   const h = harness({ 'package-lock.json': lock([]) });
   assert.equal(await run([], h.io), 0);
-  assert.match(h.out(), /^0 npm accounts/);
+  assert.match(h.out(), /^0 npm accounts?/);
 });
 
 test('an unexpected error exits 1', async () => {
@@ -270,7 +270,7 @@ test('--json never carries color, even on a TTY', async () => {
 });
 
 test('formatReport renders ready and pending history states', () => {
-  const parsed = { packages: [], skipped: { nonRegistry: 0, bundled: 0, invalid: 0 }, mismatched: 0 };
+  const parsed = { packages: [], skipped: { nonRegistry: 0, bundled: 0, invalid: 0 }, mismatched: 0, unresolved: 0 };
   const ready = buildReport({
     parsed, versions: new Map(), collaborators: new Map(),
     history: { status: 'ready', signals: [{ kind: 'trust-downgrade', name: 'a', version: '1.0.0', publisher: 'alice' }] },
@@ -301,4 +301,91 @@ test('readLockfile rejects a file over 10 MB before reading it', async () => {
 
 test('packageVersion reads the version from package.json', async () => {
   assert.match(await packageVersion(), /^\d+\.\d+\.\d+/);
+});
+
+test('S-L4: entries without resolved print a warning with the count; none, no warning', async () => {
+  const text = JSON.parse(lock([['a', '1.0.0'], ['b', '1.0.0'], ['c', '1.0.0']]));
+  delete text.packages['node_modules/a'].resolved;
+  delete text.packages['node_modules/b'].resolved;
+  const h = harness({ 'package-lock.json': JSON.stringify(text) });
+  assert.equal(await run([], h.io), 0);
+  assert.match(h.out(), /^Warning: 2 lockfile entries have no resolved URL; these names were looked up on the public npm registry/m);
+  const clean = harness({ 'package-lock.json': lock([['a', '1.0.0']]) });
+  await run([], clean.io);
+  assert.doesNotMatch(clean.out(), /no resolved URL/);
+  const one = JSON.parse(lock([['a', '1.0.0']]));
+  delete one.packages['node_modules/a'].resolved;
+  const h1 = harness({ 'package-lock.json': JSON.stringify(one) });
+  await run([], h1.io);
+  assert.match(h1.out(), /^Warning: 1 lockfile entry has no resolved URL; this name was looked up on the public npm registry/m);
+});
+
+test('the headline pluralizes: 1 npm account, 4 npm accounts', async () => {
+  const one = harness({ 'package-lock.json': lock([['c', '3.0.0']]) });
+  await run([], one.io);
+  assert.match(one.out(), /^1 npm account can publish code into this app/);
+  assert.doesNotMatch(one.out(), /^1 npm accounts/);
+  const four = harness({ 'package-lock.json': basic });
+  await run([], four.io);
+  assert.match(four.out(), /^4 npm accounts can publish code into this app/);
+});
+
+test('a fix with a setting prints it under the title', async () => {
+  const h = harness({ 'package-lock.json': basic });
+  await run([], h.io);
+  assert.match(h.out(), /^  Wait before adopting new releases: https:\/\/\S+\n    setting: min-release-age\n/m);
+  assert.match(h.out(), /^    setting: ignore-scripts=true$/m);
+  assert.match(h.out(), /^    setting: trustPolicy: no-downgrade$/m);
+});
+
+function dirHarness(files: Record<string, string>, dirs: string[], deny: string[] = []) {
+  const h = harness(files);
+  const read = h.io.readFile;
+  h.io.readFile = async (p: string) => {
+    if (dirs.includes(p)) {
+      h.reads.push(p);
+      throw Object.assign(new Error(`EISDIR: illegal operation on a directory, read`), { code: 'EISDIR' });
+    }
+    if (deny.includes(p)) {
+      h.reads.push(p);
+      throw Object.assign(new Error(`EACCES: permission denied, open '${p}'`), { code: 'EACCES' });
+    }
+    return read(p);
+  };
+  return h;
+}
+
+test('triage 15: a directory argument reads <dir>/package-lock.json', async () => {
+  for (const [arg, target] of [['.', 'package-lock.json'], ['proj', 'proj/package-lock.json'], ['proj/', 'proj/package-lock.json']] as const) {
+    const h = dirHarness({ [target]: basic }, [arg]);
+    assert.equal(await run([arg], h.io), 0, arg);
+    assert.deepEqual(h.reads, [arg, target]);
+    assert.doesNotMatch(h.err(), /unexpected error/);
+  }
+  const missing = dirHarness({}, ['proj']);
+  assert.equal(await run(['proj'], missing.io), 2);
+  assert.match(missing.err(), /lockfile not found: proj\/package-lock\.json/);
+});
+
+test('triage 15: a directory argument works against the real file system, and EACCES exits 2 with a clear message', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'wcp-cli-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'package-lock.json'), basic);
+  const real = (h: ReturnType<typeof harness>) => ({ ...h.io, readFile: readLockfile });
+  const h = harness({});
+  assert.equal(await run([dir], real(h)), 0, h.err());
+  assert.match(h.out(), /^4 npm accounts/);
+  if (process.getuid?.() !== 0) {
+    await chmod(join(dir, 'package-lock.json'), 0o000);
+    const denied = harness({});
+    assert.equal(await run([dir], real(denied)), 2);
+    assert.match(denied.err(), /permission denied/);
+    assert.doesNotMatch(denied.err(), /unexpected error/);
+  }
+});
+
+test('triage 15: EACCES on the lockfile exits 2 with a permission message that names the path', async () => {
+  const h = dirHarness({}, [], ['package-lock.json']);
+  assert.equal(await run([], h.io), 2);
+  assert.match(h.err(), /^cannot read package-lock\.json: permission denied\n/);
 });

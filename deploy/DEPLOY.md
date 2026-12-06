@@ -25,12 +25,15 @@ export VM_IP=__VM_IP__
 ssh root@$VM_IP true && scp -r deploy root@$VM_IP:/root/
 ```
 
-Root (`ssh root@$VM_IP`). Reset ufw first: Vultr images may already allow 22/tcp from anywhere, and the reset removes that. The guard stops you from enabling the firewall with an empty owner address.
+Root (`ssh root@$VM_IP`). Reset ufw first: Vultr images may already allow 22/tcp from anywhere, and the reset removes that. The block runs in its own `bash`, so a failed guard or command ends the block and never closes your root session. It stops, and `ufw --force enable` never runs, if `OWNER_IP` is empty or still the `__OWNER_IP__` placeholder, or if the SSH allow rule fails.
 
 ```
 export VM_IP=__VM_IP__ HOST=__HOST__ OWNER_IP=__OWNER_IP__
-[ -n "$OWNER_IP" ] || { echo "OWNER_IP is empty"; exit 1; }
-apt-get update && apt-get install -y nginx certbot rsync gnupg ufw
+bash <<'EOF'
+set -euo pipefail
+case "$OWNER_IP" in ""|__*) echo "OWNER_IP is empty or still a placeholder" >&2; exit 1 ;; esac
+apt-get update
+apt-get install -y nginx certbot rsync gnupg ufw
 ufw --force reset
 ufw default deny incoming
 ufw default allow outgoing
@@ -39,6 +42,7 @@ ufw allow 80/tcp
 ufw allow 443/tcp
 ufw --force enable
 ufw status verbose
+EOF
 ```
 
 Check that `ufw status` lists 22/tcp only for the owner address.
@@ -75,7 +79,7 @@ sshd -t && systemctl restart ssh
 sshd -T | grep -Ei 'password|kbd|permitroot|allowusers|authenticationmethods'
 ```
 
-The output must show `passwordauthentication no`, `kbdinteractiveauthentication no`, `authenticationmethods publickey` and `allowusers deploy root`. From a second terminal, confirm `ssh deploy@$VM_IP` works before you go on.
+The output must show `passwordauthentication no`, `kbdinteractiveauthentication no`, `authenticationmethods publickey` and one `allowusers` line per user, `allowusers deploy` and `allowusers root`. From a second terminal, confirm `ssh deploy@$VM_IP` works before you go on.
 
 ## 3. Install Node 24
 
@@ -95,7 +99,8 @@ curl -fsSLO "https://nodejs.org/dist/$V/SHASUMS256.txt"
 curl -fsSLO "https://nodejs.org/dist/$V/SHASUMS256.txt.sig"
 for fp in $NODE_SIGNERS; do gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys "$fp"; done
 gpg --batch --status-fd 1 --verify SHASUMS256.txt.sig SHASUMS256.txt | awk '$2=="VALIDSIG"{print $NF}' | grep -xFf <(printf '%s\n' $NODE_SIGNERS) >/dev/null
-grep " $T\$" SHASUMS256.txt | sha256sum -c - && tar -xJf "$T" -C /usr/local --strip-components=1 --no-same-owner
+grep " $T\$" SHASUMS256.txt | sha256sum -c -
+tar -xJf "$T" -C /usr/local --strip-components=1 --no-same-owner
 /usr/local/bin/node --version
 EOF
 ```
@@ -138,8 +143,10 @@ In the editor, write these four lines. `DATABASE_URL` is the Tiger connection st
 DATABASE_URL=postgres://__DB_USER__:__DB_PASSWORD__@__DB_HOST__:__DB_PORT__/__DB_NAME__?sslmode=require
 ALLOWED_HOSTS=__HOST__
 PORT=8787
-BACKFILL_CONCURRENCY=1
+BACKFILL_CONCURRENCY=2
 ```
+
+`BACKFILL_CONCURRENCY=2` was measured to fit the 384 MB V8 heap in the unit file. The server keeps 16 registry requests in flight at most, so the report path gets the other 14.
 
 ## 6. First deploy
 
@@ -210,7 +217,7 @@ sshd -t && systemctl restart ssh
 sshd -T | grep -Ei 'password|kbd|permitroot|allowusers|authenticationmethods'
 ```
 
-Keep the root session open until a new `ssh deploy@$VM_IP` login works and `ssh root@$VM_IP` is refused.
+The output must now show `permitrootlogin no` and a single `allowusers deploy` line. Keep the root session open until a new `ssh deploy@$VM_IP` login works and `ssh root@$VM_IP` is refused.
 
 ## 8. Verify
 
@@ -287,7 +294,13 @@ sudo journalctl -u who-can-publish --since "1 hour ago"
 sudo tail -f /var/log/nginx/error.log
 ```
 
-The app never logs request data, and nginx's access log is off, so no client IPs are kept.
+What is and is not logged:
+
+- The app logs no request data, no package names and no client addresses. Its journal holds start-up, shutdown and crash lines only.
+- nginx's access log is off, so requests and their client addresses are not written there.
+- nginx's error log is on, at the default `error` level. Rate-limit rejections are set to `info` (`limit_req_log_level` and `limit_conn_log_level` in `nginx.conf`), so they do not appear. Other error-level lines can still carry `client: <address>`, for example when the app is down and nginx cannot reach it, or when an upstream request times out.
+- ufw logs blocked packets, with the source address, to `/var/log/ufw.log` at its default level `low`. Run `ufw logging off` if you do not want that.
+- Vultr and the network between you and the VM keep their own records, which this file cannot change.
 
 ## 11. Screenshots for the GHW submission
 

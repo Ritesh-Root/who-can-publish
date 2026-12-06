@@ -1,3 +1,4 @@
+import { readLimited } from '../core/limited.ts';
 import { encodeName, isValidName } from '../core/validate.ts';
 import { publishRows } from '../core/history.ts';
 import type { Store } from './store.ts';
@@ -5,31 +6,6 @@ import type { Store } from './store.ts';
 const REGISTRY = 'https://registry.npmjs.org/';
 const TIMEOUT_MS = 30_000;
 const MAX_QUEUE = 10_000;
-
-// Reads at most maxBytes; returns null (and cancels the stream) once over the limit.
-async function readLimited(res: Response, maxBytes: number): Promise<string | null> {
-  const declared = Number(res.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await res.body?.cancel().catch(() => {});
-    return null;
-  }
-  if (!res.body) return '';
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let text = '';
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      return null;
-    }
-    text += decoder.decode(value, { stream: true });
-  }
-  return text + decoder.decode();
-}
 
 export function createBackfill(opts: {
   store: Store;

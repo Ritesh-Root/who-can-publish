@@ -172,7 +172,7 @@ test('invalid package names are dropped silently, without a fetch', async () => 
   const { store, unavailable } = fakeStore();
   let n = 0;
   const bf = createBackfill({ store, fetch: (async () => (n++, ok(fixtureText))) as typeof fetch, userAgent: 'ua' });
-  bf.enqueue(['../etc/passwd', 'UPPER', '', 'a/b']);
+  bf.enqueue(['../etc/passwd', '.hidden', '', 'a/b']);
   await bf.idle();
   assert.equal(n, 0);
   assert.deepEqual(unavailable, []);

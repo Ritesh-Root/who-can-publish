@@ -78,3 +78,29 @@ test('with a valid environment it binds 127.0.0.1, enforces the host allowlist a
     child.kill('SIGTERM');
   }
 });
+
+test('C-M5: PORT defaults to 8787', async (t) => {
+  const free = await new Promise<boolean>((resolve) => {
+    const probe = net.createServer();
+    probe.once('error', () => resolve(false));
+    probe.listen(8787, '127.0.0.1', () => probe.close(() => resolve(true)));
+  });
+  if (!free) return t.skip('port 8787 is in use on this machine');
+  const child = spawn(process.execPath, [MAIN], {
+    env: { PATH: process.env.PATH ?? '', DATABASE_URL: 'postgres://user:pw@db.invalid:5432/x?sslmode=require', ALLOWED_HOSTS: 'wcp.test' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    const out = await new Promise<string>((resolve, reject) => {
+      let text = '';
+      child.stdout.on('data', (d: Buffer) => {
+        text += d;
+        if (text.includes('\n')) resolve(text);
+      });
+      child.once('exit', () => reject(new Error('exited early')));
+    });
+    assert.equal(out, 'listening on 127.0.0.1:8787\n');
+  } finally {
+    child.kill('SIGTERM');
+  }
+});

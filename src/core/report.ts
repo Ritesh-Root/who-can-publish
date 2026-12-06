@@ -27,6 +27,7 @@ export type Report = {
     bundled: number;
     invalid: number;
     mismatched: number;
+    unresolved: number;
   };
   // Counts only, by design: no account is ever ranked or named at app level.
   concentration: { maxPackagesPerAccount: number; accountsWith10Plus: number };
@@ -98,6 +99,7 @@ export function buildReport(input: {
       bundled: parsed.skipped.bundled,
       invalid: parsed.skipped.invalid,
       mismatched: parsed.mismatched,
+      unresolved: parsed.unresolved,
     },
     concentration: {
       maxPackagesPerAccount: counts.length ? Math.max(...counts) : 0,

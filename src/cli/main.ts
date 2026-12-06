@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { registryFacts } from '../core/facts.ts';
 import type { Facts } from '../core/facts.ts';
 import { LockfileError, parseLockfile } from '../core/lockfile.ts';
 import { mapPool } from '../core/pool.ts';
+import { userAgent } from '../core/user-agent.ts';
 import { buildReport } from '../core/report.ts';
 import type { VersionFacts } from '../core/types.ts';
 import { formatReport } from './format.ts';
@@ -80,12 +82,23 @@ export async function run(argv: string[], io: Io): Promise<number> {
   const path = positionals[0] ?? DEFAULT_LOCKFILE;
 
   try {
+    // A directory argument means <dir>/package-lock.json.
+    const read = async (p: string): Promise<string> => {
+      try {
+        return await io.readFile(p);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') throw new UserError(`lockfile not found: ${p}`);
+        if (code === 'EACCES' || code === 'EPERM') throw new UserError(`cannot read ${p}: permission denied`);
+        throw e;
+      }
+    };
     let text: string;
     try {
-      text = await io.readFile(path);
+      text = await read(path);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') throw new UserError(`lockfile not found: ${path}`);
-      throw e;
+      if ((e as NodeJS.ErrnoException).code !== 'EISDIR') throw e;
+      text = await read(join(path, DEFAULT_LOCKFILE));
     }
     if (text.length > MAX_LOCKFILE_BYTES || Buffer.byteLength(text) > MAX_LOCKFILE_BYTES) {
       throw new UserError('lockfile is larger than 10 MB');
@@ -125,7 +138,7 @@ async function main(): Promise<void> {
     readFile: readLockfile,
     stdout: (s) => void process.stdout.write(s),
     stderr: (s) => void process.stderr.write(s),
-    facts: registryFacts({ userAgent: `who-can-publish/${version} (+https://github.com/OWNER/who-can-publish)` }),
+    facts: registryFacts({ userAgent: userAgent(version) }),
     isTTY: process.stdout.isTTY === true,
   });
   process.exitCode = code;

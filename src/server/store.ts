@@ -47,8 +47,8 @@ function assertSafeTls(databaseUrl: string): void {
   }
 }
 
-// refreshTrend is only for the seed script, so it stays off the Store interface that app tests fake.
-export type PgStore = Store & { close(): Promise<void>; refreshTrend(): Promise<void> };
+// refreshTrend and countSaved are only for the seed script, so they stay off the Store interface that app tests fake.
+export type PgStore = Store & { close(): Promise<void>; refreshTrend(): Promise<void>; countSaved(names: string[]): Promise<number> };
 
 export function pgStore(databaseUrl: string): PgStore {
   return createPgStore(databaseUrl, (cfg) => new pg.Pool(cfg));
@@ -166,6 +166,16 @@ export function createPgStore(
       // pg reads query_timeout per query at runtime, but @types/pg omits it from QueryConfig.
       const call = { text: "CALL refresh_continuous_aggregate('trusted_weekly', NULL, NULL)", query_timeout: REFRESH_TIMEOUT_MS };
       await pool.query(call as pg.QueryConfig);
+    },
+
+    // How many of these names have history stored; one cheap query, unlike reading every row back.
+    async countSaved(names) {
+      if (names.length === 0) return 0;
+      const { rows } = await pool.query<{ count: string }>(
+        'SELECT count(*) FROM packages WHERE name = ANY($1::text[]) AND history_at IS NOT NULL',
+        [names],
+      );
+      return Number(rows[0]?.count ?? 0);
     },
 
     close: () => pool.end(),

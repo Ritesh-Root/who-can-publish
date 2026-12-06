@@ -11,11 +11,12 @@
     "who-can-publish": "dist/src/cli/main.js"
   },
   "files": [
-    "dist"
+    "dist/src/cli",
+    "dist/src/core"
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OWNER/who-can-publish.git"
+    "url": "git+https://github.com/Ritesh-Root/who-can-publish.git"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

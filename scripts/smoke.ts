@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { registryFacts } from '../src/core/facts.ts';
+import { userAgent } from '../src/core/user-agent.ts';
 import type { Report } from '../src/core/report.ts';
 import { run } from '../src/cli/main.ts';
 
@@ -11,7 +12,7 @@ const code = await run(['--json', 'test/fixtures/lock-v3-basic.json'], {
   readFile: (p) => readFile(p, 'utf8'),
   stdout: (s) => void out.push(s),
   stderr: (s) => void err.push(s),
-  facts: registryFacts({ userAgent: 'who-can-publish-smoke (+https://github.com/OWNER/who-can-publish)' }),
+  facts: registryFacts({ userAgent: userAgent('smoke') }),
   isTTY: false,
 });
 assert.equal(code, 0, err.join(''));
